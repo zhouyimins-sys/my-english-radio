@@ -1445,6 +1445,108 @@ async def ai_transcribe_audio(
     return payload
 
 
+class AlignRequest(BaseModel):
+    audio_url: str
+    blocks: list[str]
+
+
+@app.post("/api/ai/align")
+async def ai_align_audio_blocks(
+    req: AlignRequest,
+    x_gemini_key: str | None = Header(default=None),
+) -> dict[str, Any]:
+    """Align an existing text block list (e.g. official Bible verses) to exact start timestamps in a human MP3."""
+    if not _is_allowed_audio_url(req.audio_url):
+        raise HTTPException(status_code=403, detail="该音频地址不在允许列表内")
+    effective_key = _resolve_gemini_key(x_gemini_key)
+    if len(effective_key) < 10:
+        raise HTTPException(status_code=401, detail="需要配置免费的 Google API Key")
+    if not req.blocks or len(req.blocks) > 120:
+        raise HTTPException(status_code=400, detail="文本段数超出对齐范围")
+
+    cache_key = f"align_v1:{hashlib.md5((req.audio_url + '|' + str(len(req.blocks))).encode()).hexdigest()[:16]}"
+    cached = cache_get(cache_key)
+    if cached:
+        return cached
+
+    max_bytes = 8_500_000
+    chunks: list[bytes] = []
+    total = 0
+    mime = "audio/mpeg"
+    try:
+        async with _make_async_client(timeout=25.0) as client:
+            async with client.stream("GET", req.audio_url) as resp:
+                resp.raise_for_status()
+                ct = (resp.headers.get("content-type") or "").split(";")[0].strip()
+                if ct.startswith("audio/"):
+                    mime = ct
+                async for chunk in resp.aiter_bytes(chunk_size=65536):
+                    chunks.append(chunk)
+                    total += len(chunk)
+                    if total >= max_bytes:
+                        break
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"拉取音频失败：{exc}")
+
+    audio_bytes = b"".join(chunks)
+    if len(audio_bytes) < 1000:
+        raise HTTPException(status_code=502, detail="音频文件为空")
+
+    numbered = "\n".join(f"[{i}] {b[:140]}" for i, b in enumerate(req.blocks))
+    prompt = (
+        f"Listen to this English audio recording and find the EXACT start time in seconds (number with 1 decimal place) "
+        f"when the narrator BEGINS speaking each of the {len(req.blocks)} numbered text blocks below.\n"
+        "Important: Do NOT guess early; mark the exact second the narrator starts speaking that block (after any pause from the previous block).\n"
+        f"Return strict JSON only: {{\"starts\": [s0, s1, ..., s{len(req.blocks)-1}]}} with exactly {len(req.blocks)} non-decreasing numbers.\n\n"
+        f"Blocks:\n{numbered}"
+    )
+
+    b64 = base64.b64encode(audio_bytes).decode("ascii")
+    raw = await _call_gemini(
+        effective_key,
+        [
+            {
+                "role": "user",
+                "parts": [
+                    {"inlineData": {"mimeType": mime, "data": b64}},
+                    {"text": prompt},
+                ],
+            }
+        ],
+        json_mode=True,
+    )
+
+    try:
+        parsed = json.loads(raw)
+        starts = parsed.get("starts") or []
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"对齐结果解析失败：{exc}")
+
+    if not isinstance(starts, list) or len(starts) != len(req.blocks):
+        raise HTTPException(status_code=502, detail=f"对齐段数不匹配：预期 {len(req.blocks)}，实际 {len(starts) if isinstance(starts, list) else 0}")
+
+    # Clean and ensure strictly non-decreasing timestamps
+    clean_starts: list[float] = []
+    prev = 0.0
+    for val in starts:
+        try:
+            t = max(prev, round(float(val), 2))
+        except Exception:
+            t = prev
+        clean_starts.append(t)
+        prev = t
+
+    segments: list[dict[str, Any]] = []
+    for i, text in enumerate(req.blocks):
+        st = clean_starts[i]
+        en = clean_starts[i + 1] if i + 1 < len(clean_starts) else round(st + 12.0, 2)
+        segments.append({"start": st, "end": en, "text": text})
+
+    payload = {"aligned": True, "count": len(segments), "segments": segments}
+    cache_set(cache_key, payload, ttl=7200)
+    return payload
+
+
 KNOWN_GUTENBERG_IDS: dict[str, tuple[int, str]] = {
     "great gatsby": (64317, "The Great Gatsby"),
     "sun also rises": (67138, "The Sun Also Rises"),

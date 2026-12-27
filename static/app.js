@@ -596,23 +596,54 @@ async function toggleDirectorMic() {
 
 // ==================== Global Audio Player & Synced Subtitles ====================
 
+function estimateSpeechWeight(text, isFirstLine = false) {
+  const clean = (text || "").trim();
+  if (!clean) return 10;
+  const baseChars = clean.length;
+  const sentenceEnds = (clean.match(/[.!?。！？]/g) || []).length;
+  const midPauses = (clean.match(/[,;:—–]/g) || []).length;
+  // Account for realistic human pauses after sentences, commas, and opening title
+  let weight = baseChars + sentenceEnds * 16 + midPauses * 6 + 14;
+  if (isFirstLine && baseChars < 45) {
+    weight += 38; // e.g. "Luke, Chapter 2." has a dramatic pause after it
+  }
+  return weight;
+}
+
 function buildSubtitleSegments(track) {
   if (Array.isArray(track.segments) && track.segments.length) {
-    return track.segments.map((s) => ({ start: s.start, text: s.text, timed: true }));
+    // Guarantee each segment never switches BEFORE the previous segment finishes speaking (+0.10s pause buffer)
+    return track.segments.map((s, idx, arr) => {
+      const prevEnd = idx > 0 && typeof arr[idx - 1].end === "number" ? arr[idx - 1].end : null;
+      const switchAt =
+        idx === 0
+          ? 0
+          : prevEnd !== null
+          ? Math.max(s.start, prevEnd) + 0.08
+          : s.start + 0.12;
+      return { start: s.start, end: s.end ?? null, switchAt, text: s.text, timed: true };
+    });
   }
   const raw = (track.text || "").trim();
   if (!raw) return [];
-  // Split into clean readable sentences / paragraphs for proportional synced highlighting
-  const pieces = raw
-    .split(/(?<=[.!?。！？])\s+|\n+/)
+  // Prefer paragraph/verse blocks when separated by blank lines (e.g. Bible verses), otherwise split sentences
+  let pieces = raw
+    .split(/\n{2,}/)
     .map((s) => s.trim())
     .filter((s) => s.length > 0);
-  const totalChars = pieces.reduce((acc, s) => acc + s.length, 0) || 1;
+  if (pieces.length < 3) {
+    pieces = raw
+      .split(/(?<=[.!?。！？])\s+|\n+/)
+      .map((s) => s.trim())
+      .filter((s) => s.length > 0);
+  }
+  const weights = pieces.map((s, idx) => estimateSpeechWeight(s, idx === 0));
+  const totalWeight = weights.reduce((acc, w) => acc + w, 0) || 1;
   let running = 0;
-  return pieces.map((text) => {
-    const ratioStart = running / totalChars;
-    running += text.length;
-    const ratioEnd = running / totalChars;
+  return pieces.map((text, idx) => {
+    const ratioStart = running / totalWeight;
+    running += weights[idx];
+    const ratioEnd = running / totalWeight;
     return { text, ratioStart, ratioEnd, timed: false };
   });
 }
@@ -656,31 +687,39 @@ function syncActiveSubtitle(curTime, dur) {
   if (!segs.length) return;
 
   const adjustedTime = Math.max(0, curTime + (state.syncOffsetSec || 0));
-  let activeIdx = -1;
+  let activeIdx = 0;
 
   if (segs[0].timed) {
-    // Exact millisecond lookup (reverse monotonic scan -> NEVER gets stuck in gaps!)
+    // Switch strictly AFTER the previous sentence finishes speaking & enters its pause (no early jump!)
     for (let i = segs.length - 1; i >= 0; i--) {
-      if (adjustedTime >= segs[i].start - 0.08) {
+      const threshold = typeof segs[i].switchAt === "number" ? segs[i].switchAt : segs[i].start + 0.1;
+      if (adjustedTime >= threshold) {
         activeIdx = i;
         break;
       }
     }
-    if (activeIdx < 0) activeIdx = 0;
   } else if (dur > 0) {
-    // For LibriVox human recordings, skip ~16s intro and ~8s outro for much tighter proportional sync
     const curTrack = state.queue[state.queueIndex];
-    const intro = curTrack && curTrack.bookTitle && dur > 60 ? 16 : 0;
-    const outro = curTrack && curTrack.bookTitle && dur > 60 ? 8 : 0;
+    // Account for realistic intro/outro pauses on studio human Bible MP3s and LibriVox audiobooks
+    let intro = 0;
+    let outro = 0;
+    if (curTrack && curTrack.bookTitle && dur > 60) {
+      intro = 18;
+      outro = 8;
+    } else if (curTrack && curTrack.type === "bible" && curTrack.isOriginalAudio && dur > 30) {
+      intro = 2.2;
+      outro = 4.5;
+    }
     const effectiveDur = Math.max(1, dur - intro - outro);
-    const ratio = Math.min(0.9999, Math.max(0, (adjustedTime - intro) / effectiveDur));
+    // Hold 0.45s so the highlight finishes the current paragraph's trailing words before advancing
+    const delayedTime = adjustedTime - intro - 0.45;
+    const ratio = Math.min(0.9999, Math.max(0, delayedTime / effectiveDur));
     for (let i = segs.length - 1; i >= 0; i--) {
       if (ratio >= segs[i].ratioStart) {
         activeIdx = i;
         break;
       }
     }
-    if (activeIdx < 0) activeIdx = 0;
   }
 
   if (activeIdx === state.activeSubIndex || activeIdx < 0) return;
@@ -795,9 +834,31 @@ async function autoLoadSubtitlesIfNeeded(track, reqId) {
   document.getElementById("btn-lr-next-ch").classList.toggle("hidden", !track.bookTitle);
 
   if (!track.isOriginalAudio || (track.segments && track.segments.length)) return;
-  // Studio human-narrated Bible already has full official verse text; user can still click AI button for exact timestamps
+  // Studio human-narrated Bible: auto-align official verses directly to the real narrator MP3 using Gemini!
   if (track.skipAutoTranscribe) {
-    statusEl.textContent = "🎙️ 真人专业朗读中：浅蓝色块同步标出当前段落（点「校准-5s/+5s」可微调，或点右上角「✨ AI 生成同步字幕」获取精确时间戳）";
+    if (hasAiKey() && track.audioUrl && state.activeSubSegments.length > 1 && state.activeSubSegments.length <= 120) {
+      statusEl.textContent = "🎙️ 真人深情朗读中 · 正在用 AI 自动精准对齐每节经文时间戳（约 5 秒）...";
+      statusEl.classList.remove("hidden");
+      try {
+        const blocks = state.activeSubSegments.map((s) => s.text);
+        const res = await apiPost("/api/ai/align", {
+          audio_url: track.audioUrl,
+          blocks,
+        });
+        if (reqId !== state.playRequestId) return;
+        if (res.aligned && res.segments && res.segments.length && state.queue[state.queueIndex] === track) {
+          track.segments = res.segments;
+          renderSyncedSubtitles(track);
+          state.activeSubIndex = -1;
+          syncActiveSubtitle(audioEl.currentTime || 0, audioEl.duration || 0);
+          statusEl.textContent = "✅ 已完成真人语音逐节精确对齐！浅蓝块会在每节读完停顿处平稳切到下一节";
+          return;
+        }
+      } catch (e) {
+        // Gracefully keep improved speaking-time weighted sync
+      }
+    }
+    statusEl.textContent = "🎙️ 真人专业朗读中：浅蓝色块同步标出当前段落（可点「延后2s / 提前2s」微调）";
     statusEl.classList.remove("hidden");
     return;
   }
@@ -2711,16 +2772,16 @@ function bindEvents() {
     box.scrollBy({ top: Math.max(180, box.clientHeight * 0.8), behavior: "smooth" });
   });
   document.getElementById("btn-lr-sync-minus").addEventListener("click", () => {
-    state.syncOffsetSec = (state.syncOffsetSec || 0) - 5;
+    state.syncOffsetSec = (state.syncOffsetSec || 0) - 2;
     state.activeSubIndex = -1;
     syncActiveSubtitle(audioEl.currentTime || 0, audioEl.duration || 0);
-    showToast(`同步校准：${state.syncOffsetSec > 0 ? "+" : ""}${state.syncOffsetSec} 秒`);
+    showToast(`字幕已延后 2 秒（当前偏移：${state.syncOffsetSec > 0 ? "+" : ""}${state.syncOffsetSec}s）`);
   });
   document.getElementById("btn-lr-sync-plus").addEventListener("click", () => {
-    state.syncOffsetSec = (state.syncOffsetSec || 0) + 5;
+    state.syncOffsetSec = (state.syncOffsetSec || 0) + 2;
     state.activeSubIndex = -1;
     syncActiveSubtitle(audioEl.currentTime || 0, audioEl.duration || 0);
-    showToast(`同步校准：${state.syncOffsetSec > 0 ? "+" : ""}${state.syncOffsetSec} 秒`);
+    showToast(`字幕已提前 2 秒（当前偏移：${state.syncOffsetSec > 0 ? "+" : ""}${state.syncOffsetSec}s）`);
   });
   document.getElementById("btn-bible-toc-toggle").addEventListener("click", () => {
     const p = document.getElementById("bible-toc-panel");
