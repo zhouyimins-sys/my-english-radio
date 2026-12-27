@@ -56,6 +56,8 @@ const state = {
   continuousMicStop: null,
   wakeLockSentinel: null,
   wakeLockManual: false,
+  serverHasGeminiKey: false,
+  playRequestId: 0,
 };
 
 const audioEl = document.getElementById("global-audio");
@@ -161,11 +163,15 @@ async function speakWordAloud(word) {
   } catch (e) {}
 }
 
+function hasAiKey() {
+  return Boolean(state.settings.geminiKey || state.serverHasGeminiKey);
+}
+
 function updateAiStatusIndicator(verified = null) {
   const dot = document.getElementById("ai-status-dot");
   if (!dot) return;
-  const hasKey = !!state.settings.geminiKey;
-  dot.classList.toggle("ok", verified === true || (verified === null && hasKey));
+  const ok = verified === true || (verified === null && hasAiKey());
+  dot.classList.toggle("ok", ok);
   updateCoachKeyWarning();
 }
 
@@ -174,19 +180,21 @@ function updateAiStatusIndicator(verified = null) {
 async function testGeminiKey(keyOverride = null, showResultEl = false) {
   const key = (keyOverride !== null ? keyOverride : state.settings.geminiKey).trim();
   const resEl = document.getElementById("api-key-test-result");
-  if (!key) {
+  if (!key && !state.serverHasGeminiKey) {
     if (showResultEl && resEl) resEl.textContent = "❌ 还没有填入 API Key";
-    showToast("请先在「⚙️ 设置」里填入 Google AI Studio API Key", 3200);
+    showToast("请先在「⚙️ 设置」里填入 Google AI Studio API Key（或配置到 Vercel 环境变量永久生效）", 3800);
     openSettingsModal();
     return false;
   }
 
   if (showResultEl && resEl) resEl.textContent = "正在连接 Google AI 测试...";
-  showToast("🧪 正在测试你的 Google API Key...");
+  showToast("🧪 正在测试 Google AI 连接...");
   try {
+    const headers = {};
+    if (key) headers["X-Gemini-Key"] = key;
     const resp = await fetch("/api/ai/test", {
       method: "POST",
-      headers: { "X-Gemini-Key": key },
+      headers,
     });
     const rawText = await resp.text();
     let data = {};
@@ -196,12 +204,13 @@ async function testGeminiKey(keyOverride = null, showResultEl = false) {
     if (!resp.ok) {
       throw new Error(data.detail || `HTTP ${resp.status}: ${rawText.slice(0, 140)}`);
     }
-    // Auto-save working key so user doesn't have to click Save separately
-    state.settings.geminiKey = key;
-    localStorage.setItem("er_gemini_key", key);
+    if (key) {
+      state.settings.geminiKey = key;
+      localStorage.setItem("er_gemini_key", key);
+    }
     updateAiStatusIndicator(true);
     if (showResultEl && resEl) resEl.textContent = `✅ 管用！${data.greeting || "连接成功"}`;
-    showToast(`✅ Google API Key 正常管用！${data.greeting || ""}`, 4000);
+    showToast(`✅ Google AI 正常管用！${data.greeting || ""}`, 4000);
     return true;
   } catch (err) {
     updateAiStatusIndicator(false);
@@ -308,7 +317,7 @@ async function executeDirectorAction(res) {
     }
     const data = await loadBibleChapter(state.bibleState.translation, book, chapter);
     if (data) {
-      if (p.bedtime_story && state.settings.geminiKey) {
+      if (p.bedtime_story && hasAiKey()) {
         document.getElementById("btn-bible-bedtime").click();
       } else {
         await playBibleCurrent(data);
@@ -316,7 +325,7 @@ async function executeDirectorAction(res) {
     }
   } else if (action === "play_book") {
     const q = p.query || "Count of Monte Cristo";
-    switchTab("books");
+    switchTab("novels");
     showToast(`📚 正在为你查找并加载《${q}》...`);
     try {
       const searchRes = await apiGet(`/api/audiobooks/search?q=${encodeURIComponent(q)}`);
@@ -328,7 +337,7 @@ async function executeDirectorAction(res) {
             id: `lv_${best.id}_${t.index}`,
             title: `${best.title} — ${t.title}`,
             source: `LibriVox · ${best.author || ""}`,
-            badge: "有声书",
+            badge: "英文小说",
             text: best.description || "",
             audioUrl: t.audio_url,
             isOriginalAudio: true,
@@ -345,15 +354,9 @@ async function executeDirectorAction(res) {
       showToast(`加载有声书失败：${err.message}`, 3500);
     }
   } else if (action === "play_talks") {
-    const src = p.source || "ted";
-    switchTab("books");
-    document.querySelectorAll("#books-subtabs .chip").forEach((x) => {
-      x.classList.toggle("active", x.dataset.sub === "talks");
-    });
-    document.querySelectorAll(".sub-panel").forEach((panel) => {
-      panel.classList.toggle("active", panel.id === "books-sub-talks");
-    });
-    document.querySelectorAll("#books-sub-talks [data-source]").forEach((x) => {
+    const src = p.source || "college_bound";
+    switchTab("radio");
+    document.querySelectorAll("#tab-radio [data-source]").forEach((x) => {
       x.classList.toggle("active", x.dataset.source === src);
     });
     const tracks = await loadTalks(src);
@@ -626,6 +629,10 @@ function syncActiveSubtitle(curTime, dur) {
   if (activeIdx === state.activeSubIndex || activeIdx < 0) return;
   state.activeSubIndex = activeIdx;
 
+  const pct = segs.length > 0 ? Math.round(((activeIdx + 1) / segs.length) * 100) : 0;
+  const progEl = document.getElementById("lr-progress-label");
+  if (progEl) progEl.textContent = `同步阅读：第 ${activeIdx + 1} / ${segs.length} 句（${pct}%）`;
+
   [document.getElementById("lr-text"), document.getElementById("sheet-transcript")].forEach((box) => {
     box.querySelectorAll(".sub-seg.active").forEach((el) => el.classList.remove("active"));
     const target = box.querySelector(`.sub-seg[data-sub-idx="${activeIdx}"]`);
@@ -633,7 +640,7 @@ function syncActiveSubtitle(curTime, dur) {
       target.classList.add("active");
       const container = box.closest(".live-reader-body") || box.closest(".sheet-body");
       if (container) {
-        const offset = target.offsetTop - container.offsetTop - container.clientHeight * 0.32;
+        const offset = target.offsetTop - container.offsetTop - container.clientHeight * 0.28;
         container.scrollTo({ top: Math.max(0, offset), behavior: "smooth" });
       }
     }
@@ -645,7 +652,7 @@ async function generateAiSubtitlesForTrack(track, silent = false) {
     if (!silent) showToast("当前节目已有完整同步文字");
     return;
   }
-  if (!state.settings.geminiKey) {
+  if (!hasAiKey()) {
     if (!silent) {
       showToast("需要配置免费 Google API Key 才能自动转录原声播客字幕");
       openSettingsModal();
@@ -690,36 +697,52 @@ async function generateAiSubtitlesForTrack(track, silent = false) {
   }
 }
 
-async function autoLoadSubtitlesIfNeeded(track) {
+async function loadGutenbergChapterForTrack(track, chapterNum) {
+  const statusEl = document.getElementById("lr-status");
+  statusEl.textContent = `📖 正在加载《${track.bookTitle}》第 ${chapterNum} 章原版英文文字...`;
+  statusEl.classList.remove("hidden");
+  try {
+    const res = await apiGet(
+      `/api/books/text?title=${encodeURIComponent(track.bookTitle)}&chapter=${chapterNum}`
+    );
+    if (res.found && res.text && state.queue[state.queueIndex] === track) {
+      track.gutenbergChapter = res.chapter;
+      track.gutenbergTotal = res.total_chapters;
+      track.text = res.text;
+      track.segments = null;
+      renderSyncedSubtitles(track);
+      document.getElementById("lr-body").scrollTop = 0;
+      document.getElementById("btn-lr-prev-ch").classList.remove("hidden");
+      document.getElementById("btn-lr-next-ch").classList.remove("hidden");
+      statusEl.textContent = `✅ 已载入《${res.book_title}》第 ${res.chapter}/${res.total_chapters} 章原版文字（自动跟随语音高亮翻页；如果音频和文字章号差一节，可点下方「上一章/下一章文字」微调）`;
+      return true;
+    }
+  } catch (e) {}
+  return false;
+}
+
+async function autoLoadSubtitlesIfNeeded(track, reqId) {
   const statusEl = document.getElementById("lr-status");
   const btn = document.getElementById("btn-lr-transcribe");
   statusEl.classList.add("hidden");
   btn.classList.toggle("hidden", !track.isOriginalAudio);
+  document.getElementById("btn-lr-prev-ch").classList.toggle("hidden", !track.bookTitle);
+  document.getElementById("btn-lr-next-ch").classList.toggle("hidden", !track.bookTitle);
 
   if (!track.isOriginalAudio || (track.segments && track.segments.length)) return;
 
-  // 1. For LibriVox classic books, try fetching exact free full text from Project Gutenberg first!
+  // 1. For LibriVox classic books, load exact free full text from Project Gutenberg!
   if (track.bookTitle) {
-    statusEl.textContent = `📖 正在自动匹配《${track.bookTitle}》原版英文章节文字...`;
-    statusEl.classList.remove("hidden");
-    try {
-      const res = await apiGet(
-        `/api/books/text?title=${encodeURIComponent(track.bookTitle)}&chapter=${track.chapterIndex || 1}`
-      );
-      if (res.found && res.text && state.queue[state.queueIndex] === track) {
-        track.text = res.text;
-        renderSyncedSubtitles(track);
-        statusEl.textContent = `✅ 已载入原版英文文字（第 ${res.chapter}/${res.total_chapters} 节），点单词即查词典；点右上角可生成 AI 精确时间戳字幕`;
-        return;
-      }
-    } catch (e) {}
+    const ok = await loadGutenbergChapterForTrack(track, track.gutenbergChapter || track.chapterIndex || 1);
+    if (reqId !== state.playRequestId) return;
+    if (ok) return;
   }
 
   // 2. For original news podcasts / BBC / VOA / TED (or unmatched book), auto-transcribe with Gemini!
-  if (state.settings.geminiKey) {
+  if (hasAiKey()) {
     await generateAiSubtitlesForTrack(track, true);
   } else {
-    statusEl.textContent = "💡 提示：在「⚙️ 设置」填入免费 Google API Key 后，原声播客会自动生成同步英文字幕";
+    statusEl.textContent = "💡 提示：配置好免费的 Google API Key 后，原声播客会自动生成同步英文字幕";
     statusEl.classList.remove("hidden");
   }
 }
@@ -775,30 +798,42 @@ async function playCurrentTrack() {
   const track = state.queue[state.queueIndex];
   if (!track) return;
 
+  // Monotonic token cancels any previous slower fetch so finger-tapping between programs ALWAYS switches cleanly!
+  const reqId = ++state.playRequestId;
+  clearInterval(fadeOutAndPause._id);
+  audioEl.pause();
   audioEl.volume = 1;
+
   document.getElementById("mini-player").classList.remove("hidden");
   document.getElementById("mini-title").textContent = track.title;
-  document.getElementById("mini-meta").textContent = "正在加载美音音频...";
+  document.getElementById("mini-meta").textContent = "正在切换并加载音频...";
+  document.getElementById("mini-progress-fill").style.width = "0%";
+  document.getElementById("seek-slider").value = 0;
   document.getElementById("player-source-badge").textContent = track.badge || "电台";
   document.getElementById("sheet-source").textContent = track.source || track.badge || "电台";
   document.getElementById("sheet-title").textContent = track.title;
+  document.getElementById("lr-progress-label").textContent = "正在加载同步字幕...";
+  document.getElementById("lr-body").scrollTop = 0;
   updateLiveReaderPanel(track);
   renderQueueList();
 
   try {
     const url = await resolveTrackAudioUrl(track);
+    if (reqId !== state.playRequestId) return; // Newer program selected while loading
     audioEl.src = url;
+    audioEl.load();
     audioEl.playbackRate = state.settings.speed;
     await audioEl.play();
+    if (reqId !== state.playRequestId) return;
     document.getElementById("mini-meta").textContent = `${track.source || "个人英文电台"} · 点击展开全屏字幕`;
     updateMediaSession(track);
     syncPlayButtons(true);
-    // Load Gutenberg book text or Gemini synced subtitles in background while audio plays!
-    autoLoadSubtitlesIfNeeded(track);
+    autoLoadSubtitlesIfNeeded(track, reqId);
   } catch (err) {
+    if (reqId !== state.playRequestId || err?.name === "AbortError") return;
     console.error(err);
-    document.getElementById("mini-meta").textContent = "加载失败，请点击播放重试";
-    showToast(`播放失败：${err.message}`, 3500);
+    document.getElementById("mini-meta").textContent = "请再点一下播放键开始";
+    showToast(`切换提示：${err.message}`, 3200);
     syncPlayButtons(false);
   }
 }
@@ -1665,7 +1700,7 @@ async function loadNews(category = state.newsCategory) {
     list.querySelectorAll("[data-news-ai]").forEach((btn) => {
       btn.addEventListener("click", async () => {
         const item = state.newsItems[parseInt(btn.dataset.newsAi, 10)];
-        if (!state.settings.geminiKey) {
+        if (!hasAiKey()) {
           showToast("请先在右上角「设置」中填入免费 Google AI Studio Key");
           openSettingsModal();
           return;
@@ -1847,17 +1882,55 @@ async function initCuratedBooks() {
             <p class="item-desc" style="margin-top:6px">${escapeHtml(b.note)}</p>
           </div>
           <div class="item-actions">
-            <button class="btn-primary small" data-curbook="${idx}">🎧 查看免费真人音频章节</button>
+            <button class="btn-primary small" data-curbook-play="${idx}">▶ 直接从第 1 章听</button>
+            <button class="btn-ghost small" data-curbook="${idx}">📋 选章节</button>
           </div>
         </article>`
       )
       .join("");
 
+    grid.querySelectorAll("[data-curbook-play]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const b = books[parseInt(btn.dataset.curbookPlay, 10)];
+        btn.disabled = true;
+        btn.textContent = "加载中...";
+        try {
+          const res = await apiGet(`/api/audiobooks/search?q=${encodeURIComponent(b.query)}`);
+          if (res.books && res.books.length) {
+            const best = res.books.find((x) => x.url_rss) || res.books[0];
+            const tracksRes = await apiGet(`/api/audiobooks/tracks?rss_url=${encodeURIComponent(best.url_rss)}`);
+            if (tracksRes.tracks && tracksRes.tracks.length) {
+              const queueTracks = tracksRes.tracks.map((t) => ({
+                id: `lv_${best.id}_${t.index}`,
+                title: `${best.title} — ${t.title}`,
+                source: `LibriVox · ${best.author || ""}`,
+                badge: "英文小说",
+                text: best.description || "",
+                audioUrl: t.audio_url,
+                isOriginalAudio: true,
+                bookTitle: best.title,
+                chapterIndex: t.index,
+              }));
+              await playQueue(queueTracks, 0);
+              showToast(`🎧 开始播放《${b.zh_title}》（共 ${tracksRes.tracks.length} 节）`);
+            }
+          } else {
+            showToast("LibriVox 暂时未返回该书，请点选章节或搜索");
+          }
+        } catch (err) {
+          showToast(`加载失败：${err.message}`, 3500);
+        } finally {
+          btn.disabled = false;
+          btn.textContent = "▶ 直接从第 1 章听";
+        }
+      });
+    });
+
     grid.querySelectorAll("[data-curbook]").forEach((btn) => {
       btn.addEventListener("click", async () => {
         const b = books[parseInt(btn.dataset.curbook, 10)];
         btn.disabled = true;
-        btn.textContent = "检索书库中...";
+        btn.textContent = "检索中...";
         try {
           const res = await apiGet(`/api/audiobooks/search?q=${encodeURIComponent(b.query)}`);
           if (res.books && res.books.length) {
@@ -1870,7 +1943,7 @@ async function initCuratedBooks() {
           showToast(`查询失败：${err.message}`, 3500);
         } finally {
           btn.disabled = false;
-          btn.textContent = "🎧 查看免费真人音频章节";
+          btn.textContent = "📋 选章节";
         }
       });
     });
@@ -2041,7 +2114,7 @@ async function initCoach() {
 }
 
 function updateCoachKeyWarning() {
-  document.getElementById("coach-key-warning").classList.toggle("hidden", !!state.settings.geminiKey);
+  document.getElementById("coach-key-warning").classList.toggle("hidden", hasAiKey());
 }
 
 function renderScenarioList() {
@@ -2162,7 +2235,7 @@ function appendChatMessage(role, data) {
 }
 
 async function sendCoachTurn({ message = "", audioBase64 = null, audioMime = null }) {
-  if (!state.settings.geminiKey) {
+  if (!hasAiKey()) {
     showToast("请先在右上角「设置」中填入免费 Google AI Studio API Key", 3500);
     openSettingsModal();
     return;
@@ -2356,6 +2429,28 @@ function bindEvents() {
     const cur = state.queue[state.queueIndex];
     if (cur) generateAiSubtitlesForTrack(cur, false);
   });
+  document.getElementById("btn-lr-prev-ch").addEventListener("click", () => {
+    const cur = state.queue[state.queueIndex];
+    if (cur && cur.bookTitle) {
+      const nextCh = Math.max(1, (cur.gutenbergChapter || cur.chapterIndex || 1) - 1);
+      loadGutenbergChapterForTrack(cur, nextCh);
+    }
+  });
+  document.getElementById("btn-lr-next-ch").addEventListener("click", () => {
+    const cur = state.queue[state.queueIndex];
+    if (cur && cur.bookTitle) {
+      const nextCh = (cur.gutenbergChapter || cur.chapterIndex || 1) + 1;
+      loadGutenbergChapterForTrack(cur, nextCh);
+    }
+  });
+  document.getElementById("btn-lr-page-up").addEventListener("click", () => {
+    const box = document.getElementById("lr-body");
+    box.scrollBy({ top: -Math.max(180, box.clientHeight * 0.8), behavior: "smooth" });
+  });
+  document.getElementById("btn-lr-page-down").addEventListener("click", () => {
+    const box = document.getElementById("lr-body");
+    box.scrollBy({ top: Math.max(180, box.clientHeight * 0.8), behavior: "smooth" });
+  });
   document.getElementById("btn-lr-ask").addEventListener("click", () => {
     const cur = state.queue[state.queueIndex];
     if (cur) jumpToCoachWithContext(cur.title, cur.text || cur.title, "news_chat");
@@ -2526,7 +2621,7 @@ function bindEvents() {
   });
   document.getElementById("btn-bible-bedtime").addEventListener("click", async () => {
     if (!state.currentBibleData) return;
-    if (!state.settings.geminiKey) {
+    if (!hasAiKey()) {
       showToast("请先在右上角「设置」中填入免费 Google AI Studio Key");
       openSettingsModal();
       return;
@@ -2564,16 +2659,13 @@ function bindEvents() {
     }
   });
 
-  // Books sub-tabs
-  document.querySelectorAll("#books-subtabs .chip").forEach((c) => {
+  // Novels sub-tabs
+  document.querySelectorAll("#novels-subtabs .chip").forEach((c) => {
     c.addEventListener("click", () => {
-      document.querySelectorAll("#books-subtabs .chip").forEach((x) => x.classList.remove("active"));
+      document.querySelectorAll("#novels-subtabs .chip").forEach((x) => x.classList.remove("active"));
       c.classList.add("active");
-      document.querySelectorAll(".sub-panel").forEach((p) => p.classList.remove("active"));
-      document.getElementById(`books-sub-${c.dataset.sub}`).classList.add("active");
-      if (c.dataset.sub === "talks" && !document.getElementById("talks-list").children.length) {
-        loadTalks(state.talksSource);
-      }
+      document.querySelectorAll("#tab-novels .sub-panel").forEach((p) => p.classList.remove("active"));
+      document.getElementById(`novels-sub-${c.dataset.nsub}`).classList.add("active");
     });
   });
 
@@ -2587,9 +2679,9 @@ function bindEvents() {
     document.getElementById("book-tracks-modal").classList.add("hidden")
   );
 
-  document.querySelectorAll("#books-sub-talks [data-source]").forEach((c) => {
+  document.querySelectorAll("#tab-radio [data-source]").forEach((c) => {
     c.addEventListener("click", () => {
-      document.querySelectorAll("#books-sub-talks [data-source]").forEach((x) => x.classList.remove("active"));
+      document.querySelectorAll("#tab-radio [data-source]").forEach((x) => x.classList.remove("active"));
       c.classList.add("active");
       loadTalks(c.dataset.source);
     });
@@ -2703,6 +2795,12 @@ When we start, greet me warmly in clear American English and ask which scenario 
   document.getElementById("btn-seek-fwd").addEventListener("click", () => {
     audioEl.currentTime = Math.min(audioEl.duration || 0, (audioEl.currentTime || 0) + 15);
   });
+  document.getElementById("btn-mini-back15")?.addEventListener("click", () => {
+    audioEl.currentTime = Math.max(0, (audioEl.currentTime || 0) - 15);
+  });
+  document.getElementById("btn-mini-fwd15")?.addEventListener("click", () => {
+    audioEl.currentTime = Math.min(audioEl.duration || 0, (audioEl.currentTime || 0) + 15);
+  });
   document.getElementById("seek-slider").addEventListener("input", (e) => {
     if (audioEl.duration) audioEl.currentTime = (parseFloat(e.target.value) / 100) * audioEl.duration;
   });
@@ -2741,10 +2839,13 @@ async function init() {
   updateWakeLockButton();
 
   try {
-    state.voices = await apiGet("/api/voices");
+    const h = await apiGet("/api/health");
+    state.serverHasGeminiKey = !!h.server_ai_configured;
+    state.voices = h.voices || [];
     document.getElementById("setting-voice").innerHTML = state.voices
       .map((v) => `<option value="${v.id}">${escapeHtml(v.name)}</option>`)
       .join("");
+    updateAiStatusIndicator();
   } catch (e) {}
 
   renderOfflineHub();

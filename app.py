@@ -163,9 +163,21 @@ async def fetch_json(url: str, timeout: float = 15.0, params: dict[str, Any] | N
 # Basic Metadata & Health
 # ---------------------------------------------------------------------------
 
+def _resolve_gemini_key(header_key: str | None) -> str:
+    """Use browser-supplied key if present, otherwise permanently stored server GEMINI_API_KEY env var."""
+    k = re.sub(r"\s+", "", header_key or "")
+    if len(k) >= 10:
+        return k
+    return re.sub(r"\s+", "", os.environ.get("GEMINI_API_KEY", ""))
+
+
 @app.get("/api/health")
 async def health() -> dict[str, Any]:
-    return {"status": "ok", "voices": VOICES}
+    return {
+        "status": "ok",
+        "voices": VOICES,
+        "server_ai_configured": len(_resolve_gemini_key(None)) >= 10,
+    }
 
 
 @app.get("/api/voices")
@@ -749,9 +761,10 @@ async def define_word(
 
     await asyncio.gather(lookup_dict(), lookup_zh())
 
-    # If user provided free Gemini API key, enrich with clear learner-friendly English + Chinese definitions
+    # If user provided free Gemini API key (or server GEMINI_API_KEY env var is set), enrich definitions
+    effective_key = _resolve_gemini_key(x_gemini_key)
     example_zh = ""
-    if x_gemini_key:
+    if effective_key:
         try:
             prompt = (
                 f"You are an English-Chinese learner's dictionary for a Chinese speaker living in the US.\n"
@@ -764,7 +777,7 @@ async def define_word(
                 '- "example": 1 natural everyday American English example sentence using this word\n'
                 '- "example_zh": Chinese translation of the example sentence'
             )
-            raw = await _call_gemini(x_gemini_key, [{"role": "user", "parts": [{"text": prompt}]}], json_mode=True)
+            raw = await _call_gemini(effective_key, [{"role": "user", "parts": [{"text": prompt}]}], json_mode=True)
             parsed = json.loads(raw)
             if parsed.get("phonetic") and not phonetic:
                 phonetic = parsed["phonetic"]
@@ -879,9 +892,9 @@ async def _call_gemini(
     json_mode: bool = False,
     return_model: bool = False,
 ) -> Any:
-    key = re.sub(r"\s+", "", api_key or "")
+    key = _resolve_gemini_key(api_key)
     if len(key) < 10:
-        raise HTTPException(status_code=401, detail="请先在右上角「设置」里填入免费的 Google AI Studio API Key")
+        raise HTTPException(status_code=401, detail="请先在右上角「设置」或 Vercel 环境变量中填入免费的 Google AI Studio API Key")
 
     models, probe_note = await _discover_gemini_models(key)
 
@@ -1055,10 +1068,11 @@ async def ai_command(
     req: CommandRequest,
     x_gemini_key: str | None = Header(default=None),
 ) -> dict[str, Any]:
+    effective_key = _resolve_gemini_key(x_gemini_key)
     # If no Gemini API key, use fast built-in intent matcher for text commands
-    if not x_gemini_key or len(x_gemini_key.strip()) < 10:
+    if len(effective_key) < 10:
         if req.audio_base64:
-            raise HTTPException(status_code=401, detail="语音对话需要先在右上角「设置」中填入免费的 Google AI Studio API Key")
+            raise HTTPException(status_code=401, detail="语音对话需要先在右上角「设置」或 Vercel 环境变量中配置免费的 Google API Key")
         return _local_fallback_command(req.message)
 
     sys_prompt = (
@@ -1096,7 +1110,7 @@ async def ai_command(
         user_parts.append({"text": req.message.strip()})
 
     raw = await _call_gemini(
-        x_gemini_key,
+        effective_key,
         [{"role": "user", "parts": user_parts}],
         system_instruction=sys_prompt,
         json_mode=True,
@@ -1257,8 +1271,9 @@ async def ai_transcribe_audio(
     """Generate timestamped English subtitles for free podcast / news MP3 streams using Gemini."""
     if not _is_allowed_audio_url(req.audio_url):
         raise HTTPException(status_code=403, detail="该音频地址不在允许列表内")
-    if not x_gemini_key or len(x_gemini_key.strip()) < 10:
-        raise HTTPException(status_code=401, detail="生成原声播客字幕需要先在「设置」里填入免费的 Google API Key")
+    effective_key = _resolve_gemini_key(x_gemini_key)
+    if len(effective_key) < 10:
+        raise HTTPException(status_code=401, detail="生成原声播客字幕需要先配置免费的 Google API Key")
 
     cache_key = f"transcribe:{hashlib.md5(req.audio_url.encode()).hexdigest()[:16]}"
     cached = cache_get(cache_key)
@@ -1299,7 +1314,7 @@ async def ai_transcribe_audio(
         "where 'start' is the approximate start time in integer seconds."
     )
     raw = await _call_gemini(
-        x_gemini_key,
+        effective_key,
         [
             {
                 "role": "user",
@@ -1339,17 +1354,70 @@ async def ai_transcribe_audio(
 
 
 KNOWN_GUTENBERG_IDS: dict[str, tuple[int, str]] = {
+    "great gatsby": (64317, "The Great Gatsby"),
+    "sun also rises": (67138, "The Sun Also Rises"),
     "monte cristo": (1184, "The Count of Monte Cristo"),
+    "uncle tom": (203, "Uncle Tom's Cabin"),
+    "call of the wild": (215, "The Call of the Wild"),
+    "babbitt": (1156, "Babbitt"),
+    "age of innocence": (541, "The Age of Innocence"),
+    "huckleberry finn": (76, "Adventures of Huckleberry Finn"),
+    "sherlock holmes": (1661, "The Adventures of Sherlock Holmes"),
     "benjamin franklin": (20203, "The Autobiography of Benjamin Franklin"),
     "short history of the world": (35461, "A Short History of the World"),
-    "great gatsby": (64317, "The Great Gatsby"),
     "frederick douglass": (23, "Narrative of the Life of Frederick Douglass"),
     "story of my life": (2397, "The Story of My Life"),
-    "sherlock holmes": (1661, "The Adventures of Sherlock Holmes"),
     "treasure island": (120, "Treasure Island"),
     "art of war": (132, "The Art of War"),
     "abraham lincoln": (6812, "Abraham Lincoln"),
 }
+
+
+def _split_gutenberg_chapters(raw_txt: str) -> list[str]:
+    """Split a Project Gutenberg book into REAL chapters, skipping Table of Contents & front matter."""
+    # Try explicit CHAPTER / BOOK / PART headers first
+    parts = re.split(
+        r"\n(?=\s*(?:CHAPTER|Chapter|BOOK|PART)\s+[IVXLCDM0-9]+(?:[\.\s:\-—]|$))",
+        raw_txt,
+    )
+    real_chapters = [p.strip() for p in parts if len(p.strip()) >= 1200]
+    # Drop leading front-matter/title-page/TOC block if chapter 2 starts with CHAPTER/BOOK/PART
+    if (
+        len(real_chapters) >= 2
+        and not re.match(r"^(?:chapter|book|part)\b", real_chapters[0].strip(), re.I)
+        and re.match(r"^(?:chapter|book|part)\b", real_chapters[1].strip(), re.I)
+    ):
+        real_chapters = real_chapters[1:]
+
+    # Second strategy: standalone Roman numeral chapter headings (e.g., The Great Gatsby uses I, II, III ... IX)
+    if len(real_chapters) < 3:
+        roman_parts = re.split(r"\n{2,}(?=\s*[IVXLCDM]{1,6}\.?\s*\n{2,})", raw_txt)
+        cand = [p.strip() for p in roman_parts if len(p.strip()) >= 1200]
+        if cand and not re.match(r"^[IVXLCDM]{1,6}\.?\s*$", cand[0].splitlines()[0].strip()):
+            cand = cand[1:]
+        if len(cand) >= 3:
+            real_chapters = cand
+
+    # Fallback: clean paragraph chunks (~6000 chars per chapter)
+    if len(real_chapters) < 2:
+        paras = [p.strip() for p in re.split(r"\n\s*\n", raw_txt) if p.strip()]
+        real_chapters = []
+        buf = ""
+        for p in paras:
+            if len(buf) + len(p) > 6000 and buf:
+                real_chapters.append(buf.strip())
+                buf = p
+            else:
+                buf = (buf + "\n\n" + p).strip()
+        if buf:
+            real_chapters.append(buf.strip())
+
+    # Normalize single line wraps inside paragraphs into flowing readable sentences
+    cleaned: list[str] = []
+    for ch in real_chapters[:200]:
+        paras = [re.sub(r"\s+", " ", para).strip() for para in re.split(r"\n\s*\n", ch) if para.strip()]
+        cleaned.append("\n\n".join(paras))
+    return cleaned
 
 
 @app.get("/api/books/text")
@@ -1360,7 +1428,7 @@ async def get_gutenberg_book_text(
     """Fetch matching public-domain English text from Project Gutenberg for LibriVox audiobooks."""
     clean_title = re.sub(r"\s*\(.*?\)\s*", " ", title).strip()
     clean_title = re.sub(r"\s*[-—].*$", "", clean_title).strip()
-    cache_key = f"gutenberg_book:{clean_title.lower()}"
+    cache_key = f"gutenberg_book_v2:{clean_title.lower()}"
     chapters = cache_get(cache_key)
 
     if not chapters:
@@ -1396,7 +1464,6 @@ async def get_gutenberg_book_text(
                 return {"found": False, "text": "", "total_chapters": 0}
 
             raw_txt = await fetch_text(txt_url, timeout=18.0)
-            # Strip Project Gutenberg boilerplate header/footer
             start_m = re.search(r"\*\*\*\s*START OF (?:THE|THIS) PROJECT GUTENBERG.*?\*\*\*", raw_txt, re.I)
             if start_m:
                 raw_txt = raw_txt[start_m.end():]
@@ -1405,23 +1472,8 @@ async def get_gutenberg_book_text(
                 raw_txt = raw_txt[:end_m.start()]
             raw_txt = raw_txt.replace("\r\n", "\n").strip()
 
-            # Split into chapters by CHAPTER heading if available, otherwise clean ~5500-char chunks
-            parts = re.split(r"\n(?=(?:CHAPTER|Chapter|BOOK|PART)\s+[IVXLCDM0-9]+[\.\s:])", raw_txt)
-            parts = [p.strip() for p in parts if len(p.strip()) > 350]
-            if len(parts) < 3:
-                paras = [p.strip() for p in re.split(r"\n\s*\n", raw_txt) if p.strip()]
-                parts = []
-                buf = ""
-                for p in paras:
-                    if len(buf) + len(p) > 5500 and buf:
-                        parts.append(buf.strip())
-                        buf = p
-                    else:
-                        buf = (buf + "\n\n" + p).strip()
-                if buf:
-                    parts.append(buf.strip())
-
-            chapters = {"book_title": book_title, "chapters": parts[:200]}
+            parts = _split_gutenberg_chapters(raw_txt)
+            chapters = {"book_title": book_title, "chapters": parts}
             cache_set(cache_key, chapters, ttl=7200)
         except Exception:
             return {"found": False, "text": "", "total_chapters": 0}
@@ -1430,12 +1482,15 @@ async def get_gutenberg_book_text(
     if not ch_list:
         return {"found": False, "text": "", "total_chapters": 0}
     idx = min(max(0, chapter - 1), len(ch_list) - 1)
+    ch_text = ch_list[idx][:18000]
+    first_line = ch_text.splitlines()[0][:80] if ch_text else f"Chapter {idx + 1}"
     return {
         "found": True,
         "book_title": chapters.get("book_title", clean_title),
         "chapter": idx + 1,
+        "chapter_title": first_line,
         "total_chapters": len(ch_list),
-        "text": ch_list[idx][:12000],
+        "text": ch_text,
     }
 
 

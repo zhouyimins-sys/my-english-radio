@@ -41,10 +41,11 @@
 
   <!-- Main Navigation Tabs -->
   <nav class="main-nav" role="tablist">
-    <button class="nav-tab active" data-tab="news">📰 时事新闻</button>
-    <button class="nav-tab" data-tab="bible">📖 现代圣经</button>
-    <button class="nav-tab" data-tab="books">📚 听书演讲</button>
-    <button class="nav-tab" data-tab="coach">🗣️ 口语对话</button>
+    <button class="nav-tab active" data-tab="news">📰 新闻</button>
+    <button class="nav-tab" data-tab="bible">📖 圣经</button>
+    <button class="nav-tab" data-tab="novels">📚 英文小说</button>
+    <button class="nav-tab" data-tab="radio">📻 升学与传记电台</button>
+    <button class="nav-tab" data-tab="coach">🗣️ 口语</button>
     <button class="nav-tab" data-tab="vocab">📒 单词簿 <span id="vocab-badge" class="badge hidden">0</span></button>
     <button class="nav-tab" data-tab="offline">✈️ 离线 <span id="offline-badge" class="badge hidden">0</span></button>
   </nav>
@@ -107,8 +108,17 @@
         </div>
       </div>
       <div id="lr-status" class="hint-text hidden" style="margin-top:6px;color:#fbbf24"></div>
+      <div class="lr-pager-bar">
+        <span id="lr-progress-label" class="hint-text">同步字幕就绪</span>
+        <div class="bar-actions">
+          <button id="btn-lr-prev-ch" class="btn-ghost small hidden" title="如果原版文字章号差1节，点这里微调">◀ 上一章文字</button>
+          <button id="btn-lr-next-ch" class="btn-ghost small hidden" title="切换到下一章原版文字">下一章文字 ▶</button>
+          <button id="btn-lr-page-up" class="btn-ghost small">▲ 上一页</button>
+          <button id="btn-lr-page-down" class="btn-ghost small">下一页 ▼</button>
+        </div>
+      </div>
       <div id="lr-body" class="live-reader-body">
-        <p class="hint-text" style="margin-bottom:8px">💡 同步高亮正在朗读的句子：点时间戳可回听该句，点任意英文单词立刻发音、双语翻译并收入「📒 单词簿」</p>
+        <p class="hint-text" style="margin-bottom:8px">💡 同步高亮并自动翻滚当前朗读句：点蓝色编号/时间可重听该句，点任意英文单词立刻发音+双语解释并收入「📒 单词簿」</p>
         <div id="lr-text" class="verses-body"></div>
       </div>
     </section>
@@ -198,25 +208,24 @@
       </div>
     </section>
 
-    <!-- ==================== TAB 3: AUDIOBOOKS, TALKS & CUSTOM TEXT ==================== -->
-    <section id="tab-books" class="tab-panel">
-      <div class="chip-row" id="books-subtabs">
-        <button class="chip active" data-sub="talks">📻 教育/升学/传记/历史电台</button>
-        <button class="chip" data-sub="curated">📖 精选名著 & 人物传记书</button>
-        <button class="chip" data-sub="search">🔍 搜 LibriVox 全网有声书</button>
-        <button class="chip" data-sub="custom">📝 导入自己的英文书/文章</button>
+    <!-- ==================== TAB 3: ENGLISH NOVELS (DIRECT ACCESS!) ==================== -->
+    <section id="tab-novels" class="tab-panel">
+      <div class="chip-row" id="novels-subtabs">
+        <button class="chip active" data-nsub="curated">🌟 精选美国现代与经典小说</button>
+        <button class="chip" data-nsub="search">🔍 搜索全网数万本免费有声书</button>
+        <button class="chip" data-nsub="custom">📝 导入自己的英文书 (.txt)</button>
       </div>
 
-      <!-- Sub-panel: Curated Books -->
-      <div id="books-sub-curated" class="sub-panel">
-        <p class="hint-banner">所有书目均来自免费公版真人朗读库（LibriVox），自动匹配原版英文章节文字，支持离线下载到手机。</p>
+      <!-- Sub-panel: Curated Novels -->
+      <div id="novels-sub-curated" class="sub-panel active">
+        <p class="hint-banner">精选 100% 合法免费公版名著（含《了不起的盖茨比》《太阳照常升起》《基督山伯爵》《汤姆叔叔的小屋》《野性的呼唤》等）：真人美音 MP3 朗读 + 自动匹配原版英文章节文字逐句同步滚屏！</p>
         <div id="curated-books-grid" class="card-grid"></div>
       </div>
 
       <!-- Sub-panel: Search LibriVox -->
-      <div id="books-sub-search" class="sub-panel">
+      <div id="novels-sub-search" class="sub-panel">
         <form id="librivox-search-form" class="search-bar">
-          <input type="text" id="librivox-query" placeholder="输入英文书名或作者，如 Monte Cristo, Lincoln, History, Sherlock..." required />
+          <input type="text" id="librivox-query" placeholder="输入英文书名或作者，如 Great Gatsby, Monte Cristo, Uncle Tom, Hemingway..." required />
           <button type="submit" class="btn-primary">搜索免费有声书</button>
         </form>
         <div id="librivox-results" class="card-grid">
@@ -224,42 +233,11 @@
         </div>
       </div>
 
-      <!-- Sub-panel: Radio Channels (Education, College, Biographies, History, Life & Talks) -->
-      <div id="books-sub-talks" class="sub-panel active">
-        <div class="sub-heading" style="margin-top:4px">🎓 美国子女教育 & 申请大学频道</div>
-        <div class="chip-row wrap" id="talks-source-chips-edu">
-          <button class="chip active" data-source="college_bound">🎓 美本申请全攻略 (College-Bound Kid)</button>
-          <button class="chip" data-source="college_process">🏛️ 大学招生官一线访谈</button>
-          <button class="chip" data-source="voa_edu">📖 VOA 慢速美国教育与校园</button>
-          <button class="chip" data-source="parenting">👨‍👩‍👧 Good Inside 科学育儿英语</button>
-        </div>
-
-        <div class="sub-heading">👑 人物传记 & 历史英文电台</div>
-        <div class="chip-row wrap" id="talks-source-chips-bio">
-          <button class="chip" data-source="great_lives">👑 BBC 伟大人物传记 (Great Lives)</button>
-          <button class="chip" data-source="voa_bio">🌟 VOA 慢速杰出人物传记</button>
-          <button class="chip" data-source="us_history">🇺🇸 美国历史故事 (American History Tellers)</button>
-          <button class="chip" data-source="rest_history">🌍 The Rest Is History 热门历史</button>
-          <button class="chip" data-source="history">🏛️ 罗马史经典播客</button>
-        </div>
-
-        <div class="sub-heading">📻 美国生活百科电台 & 演讲培训</div>
-        <div class="chip-row wrap" id="talks-source-chips-life">
-          <button class="chip" data-source="life_kit">🛠️ NPR Life Kit 美国生活百科</button>
-          <button class="chip" data-source="npr_upfirst">☀️ NPR Up First 12分钟晨间电台</button>
-          <button class="chip" data-source="ted">🎤 TED Talks Daily 每日演讲</button>
-          <button class="chip" data-source="bbc6min">🎓 BBC 6 Minute English</button>
-          <button class="chip" data-source="voa_stories">📖 VOA 慢速美国短篇故事</button>
-        </div>
-
-        <div id="talks-list" class="card-grid" style="margin-top:14px"></div>
-      </div>
-
       <!-- Sub-panel: Custom Text / TXT Book Import -->
-      <div id="books-sub-custom" class="sub-panel">
+      <div id="novels-sub-custom" class="sub-panel">
         <div class="card">
           <h3>导入任意英文文章或 .txt 电子书</h3>
-          <p class="hint-text">粘贴英文文本或选择本地 .txt 文件，立刻转成自然美音朗读、同步显示文字点词查意、还能离线保存。</p>
+          <p class="hint-text">粘贴英文文本或选择本地 .txt 文件，立刻转成自然美音朗读、同步高亮滚屏、点词查意、还能离线保存。</p>
           <div class="form-stack">
             <input type="text" id="custom-title" placeholder="标题（例如：My Reading Chapter 1）" />
             <div class="file-row">
@@ -291,6 +269,37 @@
           <div id="tracks-modal-body" class="tracks-list"></div>
         </div>
       </div>
+    </section>
+
+    <!-- ==================== TAB 4: EDUCATION, BIOGRAPHY & HISTORY RADIO ==================== -->
+    <section id="tab-radio" class="tab-panel">
+      <div class="sub-heading" style="margin-top:4px">🎓 美国子女教育 & 申请大学频道</div>
+      <div class="chip-row wrap" id="talks-source-chips-edu">
+        <button class="chip active" data-source="college_bound">🎓 美本申请全攻略 (College-Bound Kid)</button>
+        <button class="chip" data-source="college_process">🏛️ 大学招生官一线访谈</button>
+        <button class="chip" data-source="voa_edu">📖 VOA 慢速美国教育与校园</button>
+        <button class="chip" data-source="parenting">👨‍👩‍👧 Good Inside 科学育儿英语</button>
+      </div>
+
+      <div class="sub-heading">👑 人物传记 & 历史英文电台</div>
+      <div class="chip-row wrap" id="talks-source-chips-bio">
+        <button class="chip" data-source="great_lives">👑 BBC 伟大人物传记 (Great Lives)</button>
+        <button class="chip" data-source="voa_bio">🌟 VOA 慢速杰出人物传记</button>
+        <button class="chip" data-source="us_history">🇺🇸 美国历史故事 (American History Tellers)</button>
+        <button class="chip" data-source="rest_history">🌍 The Rest Is History 热门历史</button>
+        <button class="chip" data-source="history">🏛️ 罗马史经典播客</button>
+      </div>
+
+      <div class="sub-heading">📻 美国生活百科电台 & 演讲培训</div>
+      <div class="chip-row wrap" id="talks-source-chips-life">
+        <button class="chip" data-source="life_kit">🛠️ NPR Life Kit 美国生活百科</button>
+        <button class="chip" data-source="npr_upfirst">☀️ NPR Up First 12分钟晨间电台</button>
+        <button class="chip" data-source="ted">🎤 TED Talks Daily 每日演讲</button>
+        <button class="chip" data-source="bbc6min">🎓 BBC 6 Minute English</button>
+        <button class="chip" data-source="voa_stories">📖 VOA 慢速美国短篇故事</button>
+      </div>
+
+      <div id="talks-list" class="card-grid" style="margin-top:14px"></div>
     </section>
 
     <!-- ==================== TAB 4: AI SPEAKING COACH & VOICE TRANSLATOR ==================== -->
@@ -441,13 +450,15 @@
           <div id="mini-title" class="mini-title">准备就绪</div>
           <div id="mini-meta" class="mini-meta">点开查看全屏同步字幕 · 点词查翻译</div>
         </div>
+        <span id="sleep-timer-badge" class="timer-pill hidden">🌙 30:00</span>
       </div>
       <div class="mini-controls">
-        <span id="sleep-timer-badge" class="timer-pill hidden">🌙 30:00</span>
         <button id="btn-prev-track" class="icon-btn" title="上一条">⏮</button>
+        <button id="btn-mini-back15" class="icon-btn mobile-only-btn" title="后退15秒">↺15</button>
         <button id="btn-play-pause" class="play-btn" title="播放/暂停">▶</button>
+        <button id="btn-mini-fwd15" class="icon-btn mobile-only-btn" title="前进15秒">15↻</button>
         <button id="btn-next-track" class="icon-btn" title="下一条">⏭</button>
-        <button id="btn-expand-icon" class="icon-btn" title="展开字幕与定时">▲</button>
+        <button id="btn-expand-icon" class="icon-btn" title="展开全屏字幕与定时">▲</button>
       </div>
     </div>
   </div>
