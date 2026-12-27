@@ -173,10 +173,17 @@ async function testGeminiKey(keyOverride = null, showResultEl = false) {
       method: "POST",
       headers: { "X-Gemini-Key": key },
     });
-    const data = await resp.json().catch(() => ({}));
+    const rawText = await resp.text();
+    let data = {};
+    try {
+      data = JSON.parse(rawText);
+    } catch (e) {}
     if (!resp.ok) {
-      throw new Error(data.detail || `HTTP ${resp.status}`);
+      throw new Error(data.detail || `HTTP ${resp.status}: ${rawText.slice(0, 140)}`);
     }
+    // Auto-save working key so user doesn't have to click Save separately
+    state.settings.geminiKey = key;
+    localStorage.setItem("er_gemini_key", key);
     updateAiStatusIndicator(true);
     if (showResultEl && resEl) resEl.textContent = `✅ 管用！${data.greeting || "连接成功"}`;
     showToast(`✅ Google API Key 正常管用！${data.greeting || ""}`, 4000);
