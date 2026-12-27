@@ -24,10 +24,13 @@
       </div>
     </div>
     <div class="header-actions">
-      <button id="btn-bedtime-radio" class="pill-btn accent" title="一键编排今晚新闻+圣经连播并开启智能入睡守护">
+      <button id="btn-bedtime-radio" class="pill-btn accent" title="一键编排今晚新闻+圣经连播，自动开启屏幕常亮和入睡检测">
         🌙 睡前连播
       </button>
-      <button id="btn-sleep-guard" class="pill-btn" title="开启后20分钟无操作将轻声确认，睡着无回应自动淡出停播">
+      <button id="btn-wake-lock" class="pill-btn" title="播放或看字幕时保持 iPhone/iPad/电脑屏幕不黑屏">
+        ☀️ 屏幕常亮: 自动
+      </button>
+      <button id="btn-sleep-guard" class="pill-btn" title="20分钟无动静自动压低音量，20秒内说话就继续播，睡着无声则淡出停播并允许黑屏">
         😴 入睡检测: 关
       </button>
       <button id="btn-settings" class="pill-btn" title="设置并测试 Google API Key 与声音">
@@ -113,9 +116,12 @@
     <div id="sleep-guard-modal" class="modal hidden">
       <div class="modal-card" style="text-align:center">
         <div style="font-size:42px;margin-bottom:8px">🌙</div>
-        <h3 style="margin:0 0 8px">检测到你已静置 20 分钟，还醒着吗？</h3>
+        <h3 style="margin:0 0 8px">已安静 20 分钟，还醒着吗？</h3>
+        <p id="sg-mic-hint" class="hint-text" style="font-size:14px;color:#86efac;margin-bottom:8px">
+          🎙️ 正在聆听：直接说一声“继续”或碰一下屏幕即可继续听
+        </p>
         <p class="hint-text" style="font-size:14px;margin-bottom:16px">
-          如果已经睡着不用理会，<strong id="sg-countdown" style="color:#fbbf24">15</strong> 秒后将柔和淡出音量并自动停止播放，祝好梦！
+          如果已经睡着不用理会，<strong id="sg-countdown" style="color:#fbbf24">20</strong> 秒后将柔和淡出停播并自动允许息屏，祝好梦！
         </p>
         <div class="bar-actions" style="justify-content:center">
           <button id="btn-sg-awake" class="btn-primary">✋ 我还醒着，继续听</button>
@@ -545,6 +551,16 @@
         <label class="toggle-label">
           <input type="checkbox" id="setting-auto-pronounce" checked />
           <span>点击生词查词典时自动朗读美音发音</span>
+        </label>
+
+        <label class="toggle-label">
+          <input type="checkbox" id="setting-keep-screen-on" checked />
+          <span>☀️ 播放节目与显示字幕时自动保持屏幕常亮（不黑屏）</span>
+        </label>
+
+        <label class="toggle-label">
+          <input type="checkbox" id="setting-continuous-mic-guard" />
+          <span>🎙️ 入睡检测开启全程麦克风声响监测（翻身/说话自动重置 20 分钟；注：部分蓝牙音箱持续开麦可能会降低音质，默认仅在 20 分钟后降音量时开麦听你回应）</span>
         </label>
 
         <button id="btn-save-settings" class="btn-primary">保存设置</button>

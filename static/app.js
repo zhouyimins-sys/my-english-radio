@@ -9,6 +9,8 @@ const state = {
     speed: parseFloat(localStorage.getItem("er_speed") || "0.95"),
     autoPronounce: localStorage.getItem("er_auto_pronounce") !== "false",
     enOnlyMode: localStorage.getItem("er_vocab_en_only") === "true",
+    keepScreenOn: localStorage.getItem("er_keep_screen_on") !== "false",
+    continuousMicGuard: localStorage.getItem("er_continuous_mic_guard") === "true",
   },
   voices: [],
   newsCategory: "all",
@@ -50,6 +52,10 @@ const state = {
   sleepGuardCheckId: null,
   sleepGuardCountdownId: null,
   sleepGuardPromptOpen: false,
+  sleepGuardMicStop: null,
+  continuousMicStop: null,
+  wakeLockSentinel: null,
+  wakeLockManual: false,
 };
 
 const audioEl = document.getElementById("global-audio");
@@ -857,8 +863,18 @@ function renderQueueList() {
   });
 }
 
-audioEl.addEventListener("play", () => syncPlayButtons(true));
-audioEl.addEventListener("pause", () => syncPlayButtons(false));
+audioEl.addEventListener("play", () => {
+  syncPlayButtons(true);
+  if (state.settings.keepScreenOn || state.wakeLockManual) {
+    requestWakeLock(true);
+  }
+});
+audioEl.addEventListener("pause", () => {
+  syncPlayButtons(false);
+  if (!state.wakeLockManual) {
+    releaseWakeLock();
+  }
+});
 audioEl.addEventListener("timeupdate", () => {
   const cur = audioEl.currentTime || 0;
   const dur = audioEl.duration || 0;
@@ -882,12 +898,89 @@ audioEl.addEventListener("ended", () => {
   playNextInQueue();
 });
 
-// ==================== Sleep Timer & Smart Sleep Guard (Gentle Fade-Out) ====================
+// ==================== Screen Wake Lock (Keep iPhone/iPad/PC Screen Awake for Subtitles) ====================
+
+function updateWakeLockButton() {
+  const btn = document.getElementById("btn-wake-lock");
+  if (!btn) return;
+  const active = !!state.wakeLockSentinel;
+  btn.classList.toggle("guard-on", active || state.wakeLockManual);
+  if (state.wakeLockManual) {
+    btn.textContent = active ? "☀️ 屏幕常亮: 常开" : "☀️ 屏幕常亮: 开";
+  } else if (active) {
+    btn.textContent = "☀️ 屏幕常亮: 运行中";
+  } else {
+    btn.textContent = state.settings.keepScreenOn ? "☀️ 屏幕常亮: 自动" : "☀️ 屏幕常亮: 关";
+  }
+}
+
+async function requestWakeLock(silent = false) {
+  if (!("wakeLock" in navigator)) {
+    if (!silent) showToast("当前浏览器不支持屏幕常亮接口，请在 iPhone/iPad Safari 16.4+ 或 Chrome 使用", 3800);
+    return false;
+  }
+  if (state.wakeLockSentinel) {
+    updateWakeLockButton();
+    return true;
+  }
+  try {
+    state.wakeLockSentinel = await navigator.wakeLock.request("screen");
+    state.wakeLockSentinel.addEventListener("release", () => {
+      state.wakeLockSentinel = null;
+      updateWakeLockButton();
+    });
+    updateWakeLockButton();
+    if (!silent) showToast("☀️ 已开启屏幕常亮：看字幕不会自动黑屏（睡着停播后会自动允许息屏）", 3500);
+    return true;
+  } catch (err) {
+    if (!silent) showToast(`屏幕常亮暂未激活：${err.message}`, 3200);
+    updateWakeLockButton();
+    return false;
+  }
+}
+
+async function releaseWakeLock() {
+  if (state.wakeLockSentinel) {
+    try {
+      await state.wakeLockSentinel.release();
+    } catch (e) {}
+    state.wakeLockSentinel = null;
+  }
+  updateWakeLockButton();
+}
+
+async function toggleWakeLockManual() {
+  state.wakeLockManual = !state.wakeLockManual;
+  if (state.wakeLockManual) {
+    await requestWakeLock(false);
+  } else {
+    if (audioEl.paused) {
+      await releaseWakeLock();
+    }
+    updateWakeLockButton();
+    showToast("已切回自动模式（仅在播放音频时保持亮屏）");
+  }
+}
+
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "visible") {
+    if (state.wakeLockManual || (!audioEl.paused && state.settings.keepScreenOn)) {
+      requestWakeLock(true);
+    }
+  }
+});
+
+// ==================== Sleep Timer & Voice-Response Smart Sleep Guard ====================
 
 function fadeOutAndPause(reasonMsg = "🌙 已柔和淡出停播，晚安！") {
   clearInterval(fadeOutAndPause._id);
+  stopSleepGuardPromptMic();
+  stopContinuousMicGuard();
+  // Release manual wake lock on sleep shutdown so iPhone/iPad can turn off screen & save battery!
+  state.wakeLockManual = false;
   if (audioEl.paused) {
     audioEl.volume = 1;
+    releaseWakeLock();
     return;
   }
   const steps = 20;
@@ -900,7 +993,8 @@ function fadeOutAndPause(reasonMsg = "🌙 已柔和淡出停播，晚安！") {
       clearInterval(fadeOutAndPause._id);
       audioEl.pause();
       audioEl.volume = 1;
-      showToast(reasonMsg, 4000);
+      releaseWakeLock();
+      showToast(reasonMsg, 4500);
     }
   }, 400); // 8 seconds gentle fade-out
 }
@@ -908,8 +1002,87 @@ function fadeOutAndPause(reasonMsg = "🌙 已柔和淡出停播，晚安！") {
 function recordUserActivity() {
   state.lastUserActivity = Date.now();
   if (state.sleepGuardPromptOpen) {
-    confirmStillAwake();
+    confirmStillAwake("✋ 检测到你触碰屏幕，继续为你播放，20 分钟后再检查");
   }
+}
+
+function stopSleepGuardPromptMic() {
+  if (state.sleepGuardMicStop) {
+    try {
+      state.sleepGuardMicStop();
+    } catch (e) {}
+    state.sleepGuardMicStop = null;
+  }
+}
+
+function stopContinuousMicGuard() {
+  if (state.continuousMicStop) {
+    try {
+      state.continuousMicStop();
+    } catch (e) {}
+    state.continuousMicStop = null;
+  }
+}
+
+async function startMicEnergyMonitor({ threshold, requiredTicks, onDetected }) {
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) return null;
+  const stream = await navigator.mediaDevices.getUserMedia({
+    audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: false },
+  });
+  const AudioCtx = window.AudioContext || window.webkitAudioContext;
+  if (!AudioCtx) {
+    stream.getTracks().forEach((t) => t.stop());
+    return null;
+  }
+  const audioCtx = new AudioCtx();
+  const source = audioCtx.createMediaStreamSource(stream);
+  const analyser = audioCtx.createAnalyser();
+  analyser.fftSize = 1024;
+  source.connect(analyser);
+  const buf = new Float32Array(analyser.fftSize);
+  let activeTicks = 0;
+  let closed = false;
+
+  const timer = setInterval(() => {
+    if (closed) return;
+    analyser.getFloatTimeDomainData(buf);
+    let sum = 0;
+    for (let i = 0; i < buf.length; i++) sum += buf[i] * buf[i];
+    const rms = Math.sqrt(sum / buf.length);
+    if (rms >= threshold) {
+      activeTicks += 1;
+      if (activeTicks >= requiredTicks) {
+        activeTicks = 0;
+        onDetected(rms);
+      }
+    } else {
+      activeTicks = Math.max(0, activeTicks - 1);
+    }
+  }, 100);
+
+  return () => {
+    if (closed) return;
+    closed = true;
+    clearInterval(timer);
+    audioCtx.close().catch(() => {});
+    stream.getTracks().forEach((t) => t.stop());
+  };
+}
+
+async function startContinuousMicGuard() {
+  stopContinuousMicGuard();
+  if (!state.sleepGuardEnabled || !state.settings.continuousMicGuard) return;
+  try {
+    state.continuousMicStop = await startMicEnergyMonitor({
+      threshold: 0.045,
+      requiredTicks: 3,
+      onDetected: () => {
+        if (!state.sleepGuardPromptOpen) {
+          state.lastUserActivity = Date.now();
+        }
+      },
+    });
+  } catch (e) {}
 }
 
 function toggleSleepGuard(forceVal = null) {
@@ -921,7 +1094,13 @@ function toggleSleepGuard(forceVal = null) {
 
   clearInterval(state.sleepGuardCheckId);
   if (state.sleepGuardEnabled) {
-    showToast("😴 智能入睡检测已开启：静置 20 分钟无操作将轻声确认，睡着无回应自动淡出停播", 4000);
+    if (state.settings.continuousMicGuard) {
+      startContinuousMicGuard();
+    }
+    showToast(
+      "😴 入睡检测已开启：安静 20 分钟将自动降低音量，20 秒内说一声即可继续听，睡着无声则淡出停播并息屏",
+      4500
+    );
     state.sleepGuardCheckId = setInterval(() => {
       if (!state.sleepGuardEnabled || audioEl.paused || state.sleepGuardPromptOpen) return;
       const idleMs = Date.now() - state.lastUserActivity;
@@ -930,18 +1109,43 @@ function toggleSleepGuard(forceVal = null) {
       }
     }, 10000);
   } else {
+    stopContinuousMicGuard();
     dismissSleepGuardPrompt(false);
     showToast("已关闭智能入睡检测");
   }
 }
 
-function triggerSleepGuardPrompt() {
+async function triggerSleepGuardPrompt() {
   state.sleepGuardPromptOpen = true;
-  audioEl.volume = 0.22;
+  audioEl.volume = 0.18;
   const modal = document.getElementById("sleep-guard-modal");
   const countEl = document.getElementById("sg-countdown");
+  const micHint = document.getElementById("sg-mic-hint");
   modal.classList.remove("hidden");
-  let rem = 15;
+
+  // Open mic during the 20s quiet window so user can simply speak ("继续"/"没睡"/"yes") without touching screen!
+  stopContinuousMicGuard();
+  stopSleepGuardPromptMic();
+  try {
+    state.sleepGuardMicStop = await startMicEnergyMonitor({
+      threshold: 0.032,
+      requiredTicks: 3,
+      onDetected: () => {
+        if (state.sleepGuardPromptOpen) {
+          confirmStillAwake("🎙️ 听到你说话啦！已恢复音量继续播放，20 分钟后再检查");
+        }
+      },
+    });
+    if (micHint) {
+      micHint.textContent = state.sleepGuardMicStop
+        ? "🎙️ 麦克风已开启聆听：直接说一声“继续/没睡”或碰屏幕即可继续听"
+        : "💡 碰一下屏幕即可继续听（未开启麦克风权限）";
+    }
+  } catch (e) {
+    if (micHint) micHint.textContent = "💡 轻碰屏幕即可继续听，无操作将自动淡出停播";
+  }
+
+  let rem = 20;
   countEl.textContent = String(rem);
   clearInterval(state.sleepGuardCountdownId);
   state.sleepGuardCountdownId = setInterval(() => {
@@ -949,28 +1153,34 @@ function triggerSleepGuardPrompt() {
     countEl.textContent = String(Math.max(0, rem));
     if (rem <= 0) {
       clearInterval(state.sleepGuardCountdownId);
+      stopSleepGuardPromptMic();
       modal.classList.add("hidden");
       state.sleepGuardPromptOpen = false;
-      fadeOutAndPause("🌙 检测到你已入睡，已柔和淡出停止播放，祝好梦！");
+      fadeOutAndPause("🌙 20 秒无声回应，已柔和淡出停播并允许屏幕熄灭，祝好梦！");
     }
   }, 1000);
 }
 
-function confirmStillAwake() {
+function confirmStillAwake(msg = "✋ 好的，继续为你播放，20 分钟后再检查") {
   clearInterval(state.sleepGuardCountdownId);
+  stopSleepGuardPromptMic();
   state.sleepGuardPromptOpen = false;
   document.getElementById("sleep-guard-modal").classList.add("hidden");
   audioEl.volume = 1;
   state.lastUserActivity = Date.now();
-  showToast("✋ 好的，继续为你播放，20 分钟后再检查");
+  if (state.settings.continuousMicGuard && state.sleepGuardEnabled) {
+    startContinuousMicGuard();
+  }
+  showToast(msg, 3200);
 }
 
 function dismissSleepGuardPrompt(shouldStop) {
   clearInterval(state.sleepGuardCountdownId);
+  stopSleepGuardPromptMic();
   state.sleepGuardPromptOpen = false;
   document.getElementById("sleep-guard-modal").classList.add("hidden");
   if (shouldStop) {
-    fadeOutAndPause("🌙 晚安！已为你停止播放");
+    fadeOutAndPause("🌙 晚安！已为你停止播放并允许屏幕熄灭");
   } else {
     audioEl.volume = 1;
   }
@@ -2096,6 +2306,8 @@ function openSettingsModal() {
   document.getElementById("setting-voice").value = state.settings.voice;
   document.getElementById("setting-speed").value = String(state.settings.speed);
   document.getElementById("setting-auto-pronounce").checked = state.settings.autoPronounce;
+  document.getElementById("setting-keep-screen-on").checked = state.settings.keepScreenOn;
+  document.getElementById("setting-continuous-mic-guard").checked = state.settings.continuousMicGuard;
   document.getElementById("api-key-test-result").textContent = "";
   document.getElementById("settings-modal").classList.remove("hidden");
 }
@@ -2150,10 +2362,11 @@ function bindEvents() {
   });
   document.getElementById("lr-en-only").addEventListener("change", (e) => syncEnOnlyCheckboxes(e.target.checked));
 
-  // Header, Sleep Guard & Settings
+  // Header, Wake Lock, Sleep Guard & Settings
   document.getElementById("btn-bedtime-radio").addEventListener("click", () => startBedtimeRadio(30));
+  document.getElementById("btn-wake-lock").addEventListener("click", toggleWakeLockManual);
   document.getElementById("btn-sleep-guard").addEventListener("click", () => toggleSleepGuard());
-  document.getElementById("btn-sg-awake").addEventListener("click", confirmStillAwake);
+  document.getElementById("btn-sg-awake").addEventListener("click", () => confirmStillAwake());
   document.getElementById("btn-sg-sleep-now").addEventListener("click", () => dismissSleepGuardPrompt(true));
   ["pointerdown", "keydown", "touchstart"].forEach((ev) => {
     document.addEventListener(ev, recordUserActivity, { passive: true });
@@ -2172,12 +2385,26 @@ function bindEvents() {
     state.settings.voice = document.getElementById("setting-voice").value;
     state.settings.speed = parseFloat(document.getElementById("setting-speed").value);
     state.settings.autoPronounce = document.getElementById("setting-auto-pronounce").checked;
+    state.settings.keepScreenOn = document.getElementById("setting-keep-screen-on").checked;
+    state.settings.continuousMicGuard = document.getElementById("setting-continuous-mic-guard").checked;
     localStorage.setItem("er_gemini_key", state.settings.geminiKey);
     localStorage.setItem("er_voice", state.settings.voice);
     localStorage.setItem("er_speed", String(state.settings.speed));
     localStorage.setItem("er_auto_pronounce", String(state.settings.autoPronounce));
+    localStorage.setItem("er_keep_screen_on", String(state.settings.keepScreenOn));
+    localStorage.setItem("er_continuous_mic_guard", String(state.settings.continuousMicGuard));
     audioEl.playbackRate = state.settings.speed;
     document.getElementById("player-speed").value = String(state.settings.speed);
+    if (!state.settings.keepScreenOn && !state.wakeLockManual) {
+      releaseWakeLock();
+    } else if (!audioEl.paused && state.settings.keepScreenOn) {
+      requestWakeLock(true);
+    }
+    if (state.sleepGuardEnabled) {
+      if (state.settings.continuousMicGuard) startContinuousMicGuard();
+      else stopContinuousMicGuard();
+    }
+    updateWakeLockButton();
     updateAiStatusIndicator();
     document.getElementById("settings-modal").classList.add("hidden");
     showToast("✅ 设置已保存");
@@ -2483,6 +2710,7 @@ async function init() {
   document.getElementById("player-speed").value = String(state.settings.speed);
   syncEnOnlyCheckboxes(state.settings.enOnlyMode);
   updateAiStatusIndicator();
+  updateWakeLockButton();
 
   try {
     state.voices = await apiGet("/api/voices");
