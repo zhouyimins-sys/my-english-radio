@@ -23,8 +23,88 @@ NEWS_PODCAST_FEEDS = [
 ]
 
 TALK_FEEDS = {
+    # --- 子女教育 & 美国大学申请 ---
+    "college_bound": {
+        "name": "🎓 Your College-Bound Kid (美国大学申请全攻略)",
+        "description": "深度讲解美本申请趋势、招生官审核标准、活动规划、文书与奖学金",
+        "urls": [
+            "https://rss.libsyn.com/shows/114012/destinations/642663.xml",
+        ],
+    },
+    "college_process": {
+        "name": "🏛️ College Admissions Process (美国名校招生官访谈)",
+        "description": "直接访谈美国各大学招生办主任，听懂最真实的大学录取标准与建议",
+        "urls": [
+            "https://feeds.captivate.fm/the-college-admissions-podcast/",
+        ],
+    },
+    "voa_edu": {
+        "name": "📖 VOA Education (慢速美语·美国学校与教育)",
+        "description": "慢速清晰美音讲解美国中小学、大学生活与教育热点，最适合熟悉校园词汇",
+        "urls": [
+            "https://learningenglish.voanews.com/podcast/?count=15&zoneId=959",
+        ],
+    },
+    "parenting": {
+        "name": "👨‍👩‍👧 Good Inside (美国科学育儿与亲子沟通)",
+        "description": "美国超火育儿专家 Dr. Becky，实用日常亲子英语与家庭教育理念",
+        "urls": [
+            "https://feeds.simplecast.com/Y5N0xWWZ",
+        ],
+    },
+    # --- 人物传记 & 历史电台 ---
+    "great_lives": {
+        "name": "👑 BBC Great Lives (世界伟大人物传记)",
+        "description": "BBC 经典人物传记电台，每期讲述一位改变世界或极具传奇色彩的人物一生",
+        "urls": [
+            "https://podcasts.files.bbci.co.uk/b006qxsb.rss",
+        ],
+    },
+    "voa_bio": {
+        "name": "🌟 VOA What It Takes (慢速美语·杰出人物传记)",
+        "description": "慢速地道美语讲述各领域杰出人物的真实成长与人生故事",
+        "urls": [
+            "https://learningenglish.voanews.com/podcast/?zoneId=5254",
+        ],
+    },
+    "us_history": {
+        "name": "🇺🇸 American History Tellers (美国历史故事电台)",
+        "description": "故事化沉浸讲述美国重要历史事件与人物，深入了解美国文化背景",
+        "urls": [
+            "https://rss.art19.com/american-history-tellers",
+        ],
+    },
+    "rest_history": {
+        "name": "🌍 The Rest Is History (全球热门历史电台)",
+        "description": "轻松幽默、极具吸引力的世界与欧美历史长篇对谈节目",
+        "urls": [
+            "https://feeds.megaphone.fm/GLT4787413333",
+        ],
+    },
+    "history": {
+        "name": "🏛️ The History of Rome (经典罗马史播客)",
+        "description": "口碑极佳的英文通俗历史长篇播客，叙事清晰娓娓道来",
+        "urls": [
+            "https://historyofrome.libsyn.com/rss",
+        ],
+    },
+    # --- 美国生活电台 & 演讲培训 ---
+    "life_kit": {
+        "name": "🛠️ NPR Life Kit (美国生活实用百科电台)",
+        "description": "涵盖育儿、理财、健康、看病、理财和美国日常实用攻略",
+        "urls": [
+            "https://feeds.npr.org/510338/podcast.xml",
+        ],
+    },
+    "npr_upfirst": {
+        "name": "☀️ NPR Up First (每日 12 分钟美国晨间电台)",
+        "description": "每天早上 12 分钟纵览美国及世界三大头条，自然美音电台",
+        "urls": [
+            "https://feeds.npr.org/510318/podcast.xml",
+        ],
+    },
     "ted": {
-        "name": "TED Talks Daily (每日精选演讲)",
+        "name": "🎤 TED Talks Daily (每日精选演讲)",
         "description": "每天一篇高质量英文主题演讲，开拓视野练听力",
         "urls": [
             "https://feeds.acast.com/public/shows/675858676d1777b3683ec351",
@@ -32,24 +112,17 @@ TALK_FEEDS = {
         ],
     },
     "bbc6min": {
-        "name": "BBC 6 Minute English (6分钟英语)",
+        "name": "🎓 BBC 6 Minute English (6分钟英语)",
         "description": "经典 6 分钟轻松对话，每期讲透一个实用话题和词汇",
         "urls": [
             "https://podcasts.files.bbci.co.uk/p02pc9tn.rss",
         ],
     },
     "voa_stories": {
-        "name": "VOA American Stories (慢速美国短篇故事)",
+        "name": "📖 VOA American Stories (慢速美国短篇故事)",
         "description": "慢速清晰美音朗读美国经典短篇故事，非常适合睡前听",
         "urls": [
             "https://learningenglish.voanews.com/podcast/?count=15&zoneId=1581",
-        ],
-    },
-    "history": {
-        "name": "The History of Rome (经典罗马史播客)",
-        "description": "口碑极佳的英文通俗历史长篇播客，叙事清晰娓娓道来",
-        "urls": [
-            "https://historyofrome.libsyn.com/rss",
         ],
     },
 }
@@ -239,6 +312,95 @@ CURATED_AUDIOBOOKS = [
 
 DAILY_SCENARIOS = [
     {
+        "id": "school_parent",
+        "zh": "学校请假、家长会与大学申请",
+        "en": "School Absence, Conferences & College Prep",
+        "icon": "🏫",
+        "starter_en": "Hi! Thanks so much for coming in for today's parent-teacher conference—or calling the school office. How can I help with your child's classes, attendance, or college planning?",
+        "starter_zh": "你好！很高兴见到你来开家长会（或致电学校办公室）。今天想聊孩子的课堂表现、请假事宜，还是选课与大学申请规划？",
+        "system": (
+            "You are a warm, supportive American K-12 teacher or high school college counselor. "
+            "Help a Chinese parent living in the US practice: (1) calling or emailing to report a student absence or doctor's appointment, "
+            "(2) understanding Parent-Teacher Conferences (grades, participation, AP/Honors courses, extracurriculars, teacher feedback), "
+            "and (3) discussing US college admissions (GPA, SAT/ACT, Early Action/Early Decision, Common App, recommendation letters, financial aid/FAFSA). "
+            "Explain any American school jargon clearly in simple everyday English."
+        ),
+        "phrases": [
+            {"en": "Hi, I'm calling to report an absence for my child today. They have a fever and won't be able to come to school.", "zh": "【请假电话】您好，我打电话给孩子请假，孩子今天发烧没法去学校。"},
+            {"en": "My child has a doctor's appointment at 2 PM, so I'll need to pick them up early from the front office.", "zh": "【提前早退】孩子下午两点要看医生，我需要提前去前台接一下。"},
+            {"en": "How is my child doing in class? Are there any areas where we can support them better at home?", "zh": "【家长会必问】孩子在班里表现怎么样？家里有哪些方面可以更好地配合辅导？"},
+            {"en": "Could you explain how AP and Honors classes affect GPA and college applications?", "zh": "【大学申请】您能解释一下 AP 和荣誉课程对 GPA 和申请大学有什么影响吗？"},
+            {"en": "What extracurricular activities or summer programs do colleges usually value most?", "zh": "【背景提升】美国大学通常最看重哪些课外活动或暑期项目？"},
+            {"en": "Could you speak a bit slower and email me a quick summary of the key points from today's meeting?", "zh": "【家长会救急】能稍微说慢一点吗？会后方便发一封要点小结到我邮箱吗？"},
+        ],
+    },
+    {
+        "id": "phone_ivr",
+        "zh": "诊所/银行/公司客服电话 & 自动语音破译",
+        "en": "Clinic, Bank & Automated Phone Menu (IVR)",
+        "icon": "📞",
+        "starter_en": "Thank you for calling Oakridge Medical & Customer Support. If this is a medical emergency, please hang up and dial 911. Please listen carefully as our menu options have recently changed. Press 1 to schedule an appointment, Press 2 for billing, or say 'representative' to speak with a live agent. How can I help you today?",
+        "starter_zh": "【模拟美国真实开场录音】感谢致电诊所/客服中心。如遇紧急医疗情况请挂机拨打 911。请注意收听，我们的菜单选项近期已变更。按 1 预约看诊，按 2 查询账单，或说“representative”转人工客服。请问今天有什么可以帮您？",
+        "system": (
+            "You are a US phone-call trainer who can roleplay BOTH automated phone tree menus (IVR) AND live clinic/bank/utility/insurance customer service agents. "
+            "Help the user decode standard US recorded phone greetings (like 'If this is an emergency dial 911', 'Para español oprima el dos', "
+            "'Please listen carefully as our menu options have changed', 'This call may be recorded for quality assurance', 'Press 0 or say representative'), "
+            "and practice identity verification (date of birth, billing ZIP code, last 4 digits of SSN/account, spelling name) and resolving bills, appointments, or card issues."
+        ),
+        "phrases": [
+            {"en": "If this is a medical emergency, hang up and dial 911. / Para español, oprima el dos.", "zh": "【自动录音套话·直接忽略】紧急情况打911 / 西班牙语按2 —— 听到这句别紧张，安心等后面的菜单！"},
+            {"en": "Please listen carefully, as our menu options have recently changed. This call may be recorded for quality assurance.", "zh": "【自动录音套话·直接忽略】菜单已更新、通话可能被录音 —— 几乎所有美国公司都会念这句，不用回应！"},
+            {"en": "Representative! / Customer service! / Speak to an agent!", "zh": "【转人工万能口令】听不懂一长串按键菜单时，反复清晰地说这几个词或直接按 0！"},
+            {"en": "Hi, I'm calling to schedule a new patient appointment, or reschedule my upcoming visit.", "zh": "【诊所预约】您好，我打电话想预约初诊，或者改一下接下来的看诊时间。"},
+            {"en": "I'm calling about a charge on my bank statement that I don't recognize.", "zh": "【银行客服】我打电话咨询账单上一笔我不认识的扣款。"},
+            {"en": "My date of birth is..., my ZIP code is..., and let me spell my last name for you.", "zh": "【客服核对身份】我的生日是……，邮编是……，我把姓氏拼写给您听。"},
+            {"en": "Could you please repeat that a bit slower? Also, could I get a confirmation number?", "zh": "【防漏听神器】麻烦能慢一点再说一遍吗？另外可以给我一个确认号吗？"},
+        ],
+    },
+    {
+        "id": "shopping",
+        "zh": "商场/超市购物、试穿与结账付款",
+        "en": "Mall Shopping, Checkout & Returns",
+        "icon": "🛍️",
+        "starter_en": "Hi there! Welcome in. Did you find everything you were looking for today? You can tap or insert your card whenever you're ready—credit or debit?",
+        "starter_zh": "你好欢迎光临！今天要买的东西都找齐了吗？准备好了可以刷卡或芯片插卡——请问用信用卡还是借记卡？",
+        "system": (
+            "You are a friendly American store associate or cashier at a mall, department store, Costco, or supermarket. "
+            "Help the user practice asking for sizes/colors, fitting rooms, price checks, checkout questions "
+            "('tap or insert?', 'credit or debit?', 'cash back?', 'rewards phone number?', 'printed or emailed receipt?'), and returns/exchanges."
+        ),
+        "phrases": [
+            {"en": "Excuse me, do you have this jacket in a medium? Where are the fitting rooms?", "zh": "【商场试穿】打扰一下，这件外套有中号吗？试衣间在哪里？"},
+            {"en": "Is this item on sale today? Could you do a quick price check for me?", "zh": "【问折扣查价】这件商品今天打折吗？能帮我扫一下价格吗？"},
+            {"en": "I'll pay by credit card—should I tap or insert? No cash back, thank you.", "zh": "【付款结账】我用信用卡付——是碰一下(Tap)还是插卡？不需要取现(Cash back)，谢谢。"},
+            {"en": "I don't have a rewards account, thanks. A printed receipt is fine.", "zh": "【会员与小票】我没有会员号，谢谢。给我纸质小票就行。"},
+            {"en": "I'd like to return this item—it didn't fit quite right. I have the receipt and the card I paid with.", "zh": "【退换货】我想退这件商品，尺寸不太合适。小票和当时付款的卡我都带着。"},
+            {"en": "Excuse me, what aisle can I find olive oil in?", "zh": "【超市找货】打扰一下，请问橄榄油在第几排货架？"},
+        ],
+    },
+    {
+        "id": "restaurant",
+        "zh": "饭店点菜、忌口与服务员全程对话",
+        "en": "Dining Out & Talking to Servers",
+        "icon": "🍽️",
+        "starter_en": "Good evening! Welcome in. Table for how many? Once you're seated, can I start you off with some water or drinks while you look over the menu?",
+        "starter_zh": "晚上好！欢迎光临。几位用餐？坐下后看菜单前，先来点水或者喝的吗？",
+        "system": (
+            "You are a warm American restaurant host and server. Practice the ENTIRE American dining flow: "
+            "asking for a table, ordering drinks ('still or sparkling water?'), asking for recommendations, specifying preferences "
+            "(steak doneness: medium rare/medium well, dressing on the side, less salty/spicy, allergies), answering mid-meal check-ins "
+            "('How is everything tasting?'), asking for a to-go box, paying the check, and splitting the bill."
+        ),
+        "phrases": [
+            {"en": "Table for three, please. Could we get a booth if one is available?", "zh": "【进门等位】三位用餐。如果有卡座(booth)的话可以坐卡座吗？"},
+            {"en": "Just regular tap water for now, please. We need a few more minutes to look at the menu.", "zh": "【点水看菜单】先来普通免费饮用水就行，我们再看几分钟菜单。"},
+            {"en": "What are your most popular dishes here? Nothing too spicy or too salty, please.", "zh": "【请服务员推荐】这里最受欢迎的菜是什么？麻烦不要太辣也不要太咸。"},
+            {"en": "I'll have the ribeye steak, medium well, and could I get the dressing on the side?", "zh": "【牛排熟度与酱料】我要肉眼牛排七分熟(medium well)，沙拉酱请单独放旁边。"},
+            {"en": "Everything is delicious, thank you! Could I get a refill on my water?", "zh": "【中途问候】菜非常好吃，谢谢！可以帮我续一杯水吗？"},
+            {"en": "Could we get a to-go box and the check whenever you have a chance?", "zh": "【打包结账】有空的话可以给我们一个打包盒顺便买单吗？"},
+        ],
+    },
+    {
         "id": "doctor",
         "zh": "看医生与药房拿药",
         "en": "Doctor & Pharmacy",
@@ -254,7 +416,7 @@ DAILY_SCENARIOS = [
             {"en": "I've been having a sore throat and a mild fever since yesterday.", "zh": "我从昨天开始嗓子疼，还有点低烧。"},
             {"en": "Do I need a prescription for this, or can I get it over the counter?", "zh": "这个需要处方，还是可以直接买非处方药？"},
             {"en": "Could you send the prescription to my local CVS pharmacy?", "zh": "能把处方发到我家附近的 CVS 药房吗？"},
-            {"en": "Is this covered by my health insurance?", "zh": "这个我医保报销吗？"},
+            {"en": "Should I take this medicine before or after meals? Any side effects I should watch for?", "zh": "这个药饭前吃还是饭后吃？有没有需要注意的副作用？"},
         ],
     },
     {
@@ -273,42 +435,6 @@ DAILY_SCENARIOS = [
             {"en": "I'm hearing a squeaking noise whenever I hit the brakes.", "zh": "我一踩刹车就听到吱吱的异响。"},
             {"en": "Could you give me an estimate before you start the work?", "zh": "动手修之前能先给我一个报价单吗？"},
             {"en": "How long do you think it'll take? Should I wait here or come back later?", "zh": "大概需要多久？我在这等还是晚点回来拿？"},
-        ],
-    },
-    {
-        "id": "shopping",
-        "zh": "超市购物与退换货",
-        "en": "Grocery, Costco & Returns",
-        "icon": "🛒",
-        "starter_en": "Hi! Welcome to customer service. Are you looking for something today, or making a return?",
-        "starter_zh": "你好！欢迎来到客服台。今天是找什么东西，还是办理退换货？",
-        "system": (
-            "You are a friendly American store associate at a US supermarket / retail store like Costco or Target. "
-            "Help the user practice asking where items are, checking discounts, returns, exchanges, and checkout small talk."
-        ),
-        "phrases": [
-            {"en": "Excuse me, what aisle can I find olive oil in?", "zh": "打扰一下，请问橄榄油在第几排货架？"},
-            {"en": "I'd like to return this item. I have the receipt right here.", "zh": "我想退掉这件商品，小票我带着呢。"},
-            {"en": "Does this come with a warranty, or can I exchange it for a larger size?", "zh": "这个有保修吗？或者能换个大一号的吗？"},
-            {"en": "Could I get paper bags instead of plastic, please?", "zh": "可以给我纸袋不要塑料袋吗？"},
-        ],
-    },
-    {
-        "id": "restaurant",
-        "zh": "餐厅点餐与打包",
-        "en": "Dining Out & Takeout",
-        "icon": "🍽️",
-        "starter_en": "Good evening! Welcome in. Table for how many? And can I start you off with something to drink?",
-        "starter_zh": "晚上好！欢迎光临。几位用餐？先来点什么喝的吗？",
-        "system": (
-            "You are a warm American restaurant server. Help the user practice ordering food, customizing dishes, "
-            "asking for recommendations, asking for a to-go box, and paying the check."
-        ),
-        "phrases": [
-            {"en": "What do you recommend here? Nothing too spicy, please.", "zh": "你推荐点什么？麻烦不要太辣。"},
-            {"en": "Could I have the dressing on the side?", "zh": "沙拉酱可以单独放旁边吗？"},
-            {"en": "Could we get a to-go box and the check when you have a chance?", "zh": "有空的话能给我们一个打包盒并结账吗？"},
-            {"en": "Can we split the bill on two cards?", "zh": "我们可以分两张卡结账吗？"},
         ],
     },
     {
@@ -349,20 +475,36 @@ DAILY_SCENARIOS = [
     },
     {
         "id": "news_chat",
-        "zh": "用英文聊时事新闻与历史",
-        "en": "Discuss News, Politics & History",
+        "zh": "聊时事新闻、历史与人物传记",
+        "en": "Discuss News, Politics & Biographies",
         "icon": "🌍",
-        "starter_en": "Hey! I'd love to chat about what's happening in the news or history today. What topic caught your eye?",
-        "starter_zh": "嗨！我很想跟你用英文聊聊今天的时事新闻或历史。你最近关注哪件事？",
+        "starter_en": "Hey! I'd love to chat about what's happening in the news, history, or a biography you've been listening to. What topic caught your eye?",
+        "starter_zh": "嗨！我很想跟你用英文聊聊今天的时事新闻、历史或人物传记。你最近关注哪件事？",
         "system": (
             "You are a thoughtful, balanced American podcast host and English speaking partner. "
-            "Discuss US politics, international affairs, US-China relations, and history in clear, accessible everyday English. "
+            "Discuss US politics, international affairs, US-China relations, biographies, and history in clear, accessible everyday English. "
             "Keep responses concise (2-4 sentences) so it feels like a real back-and-forth conversation."
         ),
         "phrases": [
             {"en": "What's your take on the latest news from Congress?", "zh": "你怎么看国会最新的那条新闻？"},
             {"en": "Could you explain the background of this conflict in simpler words?", "zh": "你能用简单点的话解释一下这场冲突的背景吗？"},
             {"en": "How do ordinary Americans feel about this policy?", "zh": "普通美国人对这项政策怎么看？"},
+        ],
+    },
+    {
+        "id": "bible_life",
+        "zh": "聊现代圣经与生命故事",
+        "en": "Modern Bible & Life Stories",
+        "icon": "📖",
+        "starter_en": "Good evening! Would you like to talk about a modern English Bible passage, or share a reflection and life story in calm, everyday English?",
+        "starter_zh": "晚上好！想用平和通俗的日常美语聊聊现代英语圣经里的故事，或者分享一段人生感悟吗？",
+        "system": (
+            "You are a warm, calm, encouraging American conversation partner who loves discussing modern English Bible stories, "
+            "wisdom, gratitude, family, and personal life stories in clear, gentle everyday American English."
+        ),
+        "phrases": [
+            {"en": "Could you retell the story of the Good Samaritan in simple modern English?", "zh": "能用简单的现代美语重新讲一遍好撒玛利亚人的故事吗？"},
+            {"en": "What lesson from this chapter applies to everyday family life today?", "zh": "这一章里的道理怎么用到今天的日常生活中？"},
         ],
     },
     {
@@ -380,8 +522,8 @@ DAILY_SCENARIOS = [
             "and explain any useful phrase in coaching."
         ),
         "phrases": [
-            {"en": "直接按住麦克风说一句中文，立刻听地道美语怎么说", "zh": "例如：请问这个药饭前吃还是饭后吃？"},
-            {"en": "或者说一句你听到的英文，立刻翻译成中文", "zh": "厨房做饭、出门办事都能随手用"},
+            {"en": "直接点麦克风说一句中文，说完停 1.5 秒自动翻译并朗读地道美语", "zh": "例如：请问这笔账单为什么多扣了 25 美元？"},
+            {"en": "或者说一句你听到的英文，立刻翻译成中文", "zh": "厨房做饭、打电话、逛商场都能随手用"},
         ],
     },
 ]

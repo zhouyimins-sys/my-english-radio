@@ -21,9 +21,9 @@ const state = {
     localStorage.getItem("er_bible_state") || '{"translation":"BSB","book":"GEN","chapter":1}'
   ),
   currentBibleData: null,
-  talksSource: "ted",
+  talksSource: "college_bound",
   scenarios: [],
-  activeScenarioId: "doctor",
+  activeScenarioId: "school_parent",
   chatHistory: [],
   chatContext: null,
   queue: [],
@@ -353,7 +353,7 @@ async function executeDirectorAction(res) {
     document.querySelectorAll(".sub-panel").forEach((panel) => {
       panel.classList.toggle("active", panel.id === "books-sub-talks");
     });
-    document.querySelectorAll("#talks-source-chips .chip").forEach((x) => {
+    document.querySelectorAll("#books-sub-talks [data-source]").forEach((x) => {
       x.classList.toggle("active", x.dataset.source === src);
     });
     const tracks = await loadTalks(src);
@@ -2587,12 +2587,40 @@ function bindEvents() {
     document.getElementById("book-tracks-modal").classList.add("hidden")
   );
 
-  document.querySelectorAll("#talks-source-chips .chip").forEach((c) => {
+  document.querySelectorAll("#books-sub-talks [data-source]").forEach((c) => {
     c.addEventListener("click", () => {
-      document.querySelectorAll("#talks-source-chips .chip").forEach((x) => x.classList.remove("active"));
+      document.querySelectorAll("#books-sub-talks [data-source]").forEach((x) => x.classList.remove("active"));
       c.classList.add("active");
       loadTalks(c.dataset.source);
     });
+  });
+
+  // Copy Gemini Live Gem Prompt button
+  document.getElementById("btn-copy-gem-prompt")?.addEventListener("click", async () => {
+    const gemPrompt = `You are my personal American English Listening & Speaking Coach living in the US. I am a Chinese speaker who has lived in the US for 4+ years and wants to become confident and natural in everyday American English.
+
+CORE RULES FOR EVERY CONVERSATION (INCLUDING GEMINI LIVE VOICE):
+1. Speak clear, warm, natural everyday American English at a slightly relaxed pace (not too fast, not robotic). Use practical daily vocabulary—avoid overly academic words unless explaining them.
+2. Keep each spoken turn concise (2 to 4 sentences) and end with a natural follow-up question so it feels like a real back-and-forth conversation.
+3. If I make a grammar mistake, get stuck, or mix in Chinese words: FIRST respond naturally so the flow doesn't break, THEN briefly give 1 gentler, more native American way to say it (in English + a short Chinese tip if needed).
+4. Whenever I say "slower", "repeat", or "中文解释", immediately slow down or explain clearly in simple English + Chinese.
+
+MY FAVORITE PRACTICE SCENARIOS (switch whenever I ask):
+- School, Parenting & US College Admissions: calling school to report a child's absence/early pickup, Parent-Teacher Conferences (grades, AP/Honors, GPA, teacher feedback), talking with high school counselors about US college admissions (Common App, Early Action/Decision, extracurriculars, FAFSA).
+- US Automated Phone Menus (IVR) & Customer Service Calls: roleplay realistic clinic, hospital, bank, insurance, and utility phone calls—INCLUDING simulating the fast recorded intro ("If this is a medical emergency dial 911... menu options have changed... Press 1 for... Press 2 for...") and teaching me how to decode it, verify identity (DOB, ZIP code, spelling name), and ask for a live representative.
+- Shopping & Checkout: mall shopping, trying on sizes, asking about sales/returns, and fast cashier checkout ("tap or insert?", "credit or debit?", "cash back?", "rewards number?", "receipt?").
+- Restaurants & Dining: asking for a table/booth, ordering drinks & food, steak doneness, allergies/less salty/dressing on the side, mid-meal server check-ins, to-go boxes, and paying/tipping.
+- Doctor & Pharmacy: describing symptoms, appointments, prescriptions, insurance, CVS/Walgreens pickup.
+- Auto Repair & Everyday Errands: check engine light, brakes, oil change, estimates, airport & travel, neighbor small talk.
+- Current News, Modern Bible, Biographies & History: discussing US politics, international affairs, China-US news, modern English Bible stories, famous biographies, and life reflections.
+
+When we start, greet me warmly in clear American English and ask which scenario or topic I want to practice today!`;
+    try {
+      await navigator.clipboard.writeText(gemPrompt);
+      showToast("✅ 已复制 Gemini Live 专属设定词！打开手机 Gemini App → Gems → 新建 Gem 粘贴即可", 4500);
+    } catch (e) {
+      prompt("请全选复制下方设定词粘贴到 Gemini Gem：", gemPrompt);
+    }
   });
 
   // Custom TXT upload
@@ -2721,7 +2749,7 @@ async function init() {
 
   renderOfflineHub();
   renderVocabList();
-  await Promise.allSettled([loadNews("all"), initBible(), initCuratedBooks(), initCoach()]);
+  await Promise.allSettled([loadNews("all"), initBible(), loadTalks("college_bound"), initCuratedBooks(), initCoach()]);
 }
 
 init();

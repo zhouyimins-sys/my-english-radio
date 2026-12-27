@@ -66,7 +66,11 @@ ALLOWED_PROXY_DOMAINS = (
     "npr.org",
     "podtrac.com",
     "chrt.fm",
+    "chtbl.com",
     "pdst.fm",
+    "pscrb.fm",
+    "swap.fm",
+    "byspotify.com",
     "bbc.co.uk",
     "bbci.co.uk",
     "voanews.com",
@@ -76,6 +80,12 @@ ALLOWED_PROXY_DOMAINS = (
     "libsyn.com",
     "megaphone.fm",
     "simplecast.com",
+    "art19.com",
+    "captivate.fm",
+    "omnycontent.com",
+    "blubrry.com",
+    "buzzsprout.com",
+    "mgln.ai",
     "prxu.org",
     "streamguys1.com",
     "akamaized.net",
@@ -998,8 +1008,18 @@ def _local_fallback_command(msg: str) -> dict[str, Any]:
         return {"user_transcript": msg, "action": "play_book", "params": {"query": "Autobiography of Benjamin Franklin"}, "reply_zh": "好的，正在调出《富兰克林自传》有声书。", "reply_en": "Loading Benjamin Franklin's Autobiography."}
     if any(k in low for k in ["林肯", "lincoln"]):
         return {"user_transcript": msg, "action": "play_book", "params": {"query": "Life of Abraham Lincoln"}, "reply_zh": "好的，正在调出《林肯传》有声书。", "reply_en": "Loading Abraham Lincoln biography."}
+    if any(k in low for k in ["大学", "申请大学", "招生", "college", "admission"]):
+        return {"user_transcript": msg, "action": "play_talks", "params": {"source": "college_bound"}, "reply_zh": "好的，正在为你播放美国大学申请攻略电台。", "reply_en": "Playing the US college admissions podcast."}
+    if any(k in low for k in ["育儿", "孩子", "教育", "家长", "parenting", "education"]):
+        return {"user_transcript": msg, "action": "play_talks", "params": {"source": "voa_edu"}, "reply_zh": "好的，正在为你播放美国学校与教育慢速英语频道。", "reply_en": "Playing the American education audio channel."}
+    if any(k in low for k in ["传记", "名人", "人物", "biography", "great lives"]):
+        return {"user_transcript": msg, "action": "play_talks", "params": {"source": "great_lives"}, "reply_zh": "好的，正在为你播放 BBC 世界伟大人物传记电台。", "reply_en": "Playing BBC Great Lives biography radio."}
+    if any(k in low for k in ["美国历史", "american history"]):
+        return {"user_transcript": msg, "action": "play_talks", "params": {"source": "us_history"}, "reply_zh": "好的，正在为你播放美国历史故事电台。", "reply_en": "Playing American History Tellers."}
     if any(k in low for k in ["历史", "世界简史", "history"]):
-        return {"user_transcript": msg, "action": "play_talks", "params": {"source": "history"}, "reply_zh": "好的，正在为你播放英文历史播客。", "reply_en": "Playing the English history podcast."}
+        return {"user_transcript": msg, "action": "play_talks", "params": {"source": "rest_history"}, "reply_zh": "好的，正在为你播放英文历史电台。", "reply_en": "Playing the English history podcast."}
+    if any(k in low for k in ["生活指南", "生活百科", "life kit"]):
+        return {"user_transcript": msg, "action": "play_talks", "params": {"source": "life_kit"}, "reply_zh": "好的，正在为你播放 NPR 美国生活实用百科电台。", "reply_en": "Playing NPR Life Kit."}
     if any(k in low for k in ["ted", "演讲"]):
         return {"user_transcript": msg, "action": "play_talks", "params": {"source": "ted"}, "reply_zh": "好的，正在为你播放最新 TED Talks Daily 演讲。", "reply_en": "Playing TED Talks Daily."}
     if any(k in low for k in ["新闻", "中国", "特朗普", "美国", "国际", "news", "china", "trump"]):
@@ -1007,8 +1027,25 @@ def _local_fallback_command(msg: str) -> dict[str, Any]:
         return {"user_transcript": msg, "action": "play_news", "params": {"category": cat}, "reply_zh": "好的，马上为你播报最新英文时事新闻。", "reply_en": "Playing the latest English news briefing now."}
     if any(k in low for k in ["单词簿", "单词本", "复习", "vocab"]):
         return {"user_transcript": msg, "action": "open_vocab", "params": {}, "reply_zh": "好的，已为你打开单词簿。", "reply_en": "Opening your Vocabulary Notebook."}
-    if any(k in low for k in ["看病", "医生", "修车", "购物", "餐厅", "机场", "口语", "翻译"]):
-        sc = "doctor" if any(k in low for k in ["看病", "医生"]) else ("car_repair" if "修车" in low else ("shopping" if "购物" in low else ("restaurant" if "餐厅" in low else ("airport" if "机场" in low else ("translator" if "翻译" in low else "smalltalk")))))
+    if any(k in low for k in ["请假", "老师", "家长会", "客服", "银行", "电话", "自动语音", "看病", "医生", "修车", "购物", "商场", "付款", "餐厅", "饭店", "点菜", "机场", "口语", "翻译"]):
+        if any(k in low for k in ["请假", "老师", "家长会"]):
+            sc = "school_parent"
+        elif any(k in low for k in ["客服", "银行", "电话", "自动语音"]):
+            sc = "phone_ivr"
+        elif any(k in low for k in ["看病", "医生"]):
+            sc = "doctor"
+        elif "修车" in low:
+            sc = "car_repair"
+        elif any(k in low for k in ["购物", "商场", "付款"]):
+            sc = "shopping"
+        elif any(k in low for k in ["餐厅", "饭店", "点菜"]):
+            sc = "restaurant"
+        elif "机场" in low:
+            sc = "airport"
+        elif "翻译" in low:
+            sc = "translator"
+        else:
+            sc = "smalltalk"
         return {"user_transcript": msg, "action": "open_coach", "params": {"scenario_id": sc}, "reply_zh": "好的，已为你切换到对应口语练习场景。", "reply_en": "Switching to your English speaking practice scenario."}
     return {"user_transcript": msg, "action": "chat_reply", "params": {}, "reply_zh": "请先在右上角「设置」中填入免费 Google AI Studio API Key，我就能听懂你的任意自然对话啦！你也可以直接说「播中国新闻」「播圣经」「听基督山伯爵」「暂停」。", "reply_en": "Please add your free Google AI Studio API key in Settings for full AI conversations."}
 
@@ -1033,7 +1070,7 @@ async def ai_command(
         '- "play_news": params {"category": "all"|"us"|"world"|"china"|"podcasts"}\n'
         '- "play_bible": params {"book": 3-letter USFM code like "GEN","EXO","PSA","PRO","MAT","LUK","JHN","1CO","1SA","DAN" or "" for current/last book, "chapter": integer or 0 for current/last chapter, "bedtime_story": boolean}\n'
         '- "play_book": params {"query": English book title or author to search on LibriVox, e.g. "Count of Monte Cristo", "Autobiography of Benjamin Franklin", "Short History of the World", "Great Gatsby", "Sherlock Holmes", "Life of Abraham Lincoln", "Story of My Life", "Art of War"}\n'
-        '- "play_talks": params {"source": "ted"|"bbc6min"|"voa_stories"|"history"}\n'
+        '- "play_talks": params {"source": "college_bound"|"college_process"|"voa_edu"|"parenting"|"great_lives"|"voa_bio"|"us_history"|"rest_history"|"history"|"life_kit"|"npr_upfirst"|"ted"|"bbc6min"|"voa_stories"}\n'
         '- "start_bedtime": params {"minutes": 15|30|45|60}\n'
         '- "pause": params {}\n'
         '- "resume": params {}\n'
@@ -1042,7 +1079,7 @@ async def ai_command(
         '- "prev": params {}\n'
         '- "set_speed": params {"speed": number between 0.75 and 1.25}\n'
         '- "set_timer": params {"minutes": 0|15|30|45|60|-1}\n'
-        '- "open_coach": params {"scenario_id": "doctor"|"car_repair"|"shopping"|"restaurant"|"airport"|"smalltalk"|"news_chat"|"translator"}\n'
+        '- "open_coach": params {"scenario_id": "school_parent"|"phone_ivr"|"shopping"|"restaurant"|"doctor"|"car_repair"|"airport"|"smalltalk"|"news_chat"|"bible_life"|"translator"}\n'
         '- "open_vocab": params {} (when user asks to open or review their vocabulary notebook)\n'
         '- "define_word": params {"word": single English word/phrase the user asked to define}\n'
         '- "chat_reply": params {} (when user asks a question, wants translation, or chats about the current news/story)\n\n'

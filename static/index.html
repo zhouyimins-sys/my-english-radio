@@ -75,14 +75,15 @@
       </div>
 
       <div class="chip-row director-quick-chips">
-        <button class="chip" data-cmd="播今天的中国相关新闻">🇨🇳 播中国新闻</button>
-        <button class="chip" data-cmd="播美国政治新闻">🇺🇸 美国政治</button>
-        <button class="chip" data-cmd="读现代英语圣经">📖 读现代圣经</button>
+        <button class="chip" data-cmd="播今天的中国相关新闻">🇨🇳 中国新闻</button>
+        <button class="chip" data-cmd="读现代英语圣经">📖 现代圣经</button>
         <button class="chip" data-cmd="放基督山伯爵">📚 基督山伯爵</button>
-        <button class="chip" data-cmd="放TED演讲">🎤 TED 演讲</button>
-        <button class="chip" data-cmd="开启30分钟睡前连播">🌙 30分睡前连播</button>
+        <button class="chip" data-cmd="放人物传记">👑 名人传记</button>
+        <button class="chip" data-cmd="播申请大学的节目">🎓 大学申请</button>
+        <button class="chip" data-cmd="练打客服电话">📞 客服语音破译</button>
+        <button class="chip" data-cmd="练给学校请假">🏫 学校家长会</button>
+        <button class="chip" data-cmd="开启30分钟睡前连播">🌙 睡前连播</button>
         <button class="chip" data-cmd="暂停">⏸ 暂停</button>
-        <button class="chip" data-cmd="关闭播放">⏹ 关闭</button>
       </div>
 
       <div id="director-reply" class="director-reply hidden"></div>
@@ -200,15 +201,15 @@
     <!-- ==================== TAB 3: AUDIOBOOKS, TALKS & CUSTOM TEXT ==================== -->
     <section id="tab-books" class="tab-panel">
       <div class="chip-row" id="books-subtabs">
-        <button class="chip active" data-sub="curated">📖 精选名著 & 人物传记</button>
+        <button class="chip active" data-sub="talks">📻 教育/升学/传记/历史电台</button>
+        <button class="chip" data-sub="curated">📖 精选名著 & 人物传记书</button>
         <button class="chip" data-sub="search">🔍 搜 LibriVox 全网有声书</button>
-        <button class="chip" data-sub="talks">🎤 TED 演讲 / BBC / VOA / 历史</button>
         <button class="chip" data-sub="custom">📝 导入自己的英文书/文章</button>
       </div>
 
       <!-- Sub-panel: Curated Books -->
-      <div id="books-sub-curated" class="sub-panel active">
-        <p class="hint-banner">所有书目均来自免费公版真人朗读库（LibriVox），支持直接播放与离线下载到手机，开车/坐飞机都能听。</p>
+      <div id="books-sub-curated" class="sub-panel">
+        <p class="hint-banner">所有书目均来自免费公版真人朗读库（LibriVox），自动匹配原版英文章节文字，支持离线下载到手机。</p>
         <div id="curated-books-grid" class="card-grid"></div>
       </div>
 
@@ -223,15 +224,35 @@
         </div>
       </div>
 
-      <!-- Sub-panel: Talks & Learning Podcasts -->
-      <div id="books-sub-talks" class="sub-panel">
-        <div class="chip-row" id="talks-source-chips">
-          <button class="chip active" data-source="ted">🎤 TED Talks Daily</button>
-          <button class="chip" data-source="bbc6min">🎓 BBC 6 Minute English</button>
-          <button class="chip" data-source="voa_stories">📖 VOA 慢速美国故事</button>
-          <button class="chip" data-source="history">🏛️ 罗马史英文播客</button>
+      <!-- Sub-panel: Radio Channels (Education, College, Biographies, History, Life & Talks) -->
+      <div id="books-sub-talks" class="sub-panel active">
+        <div class="sub-heading" style="margin-top:4px">🎓 美国子女教育 & 申请大学频道</div>
+        <div class="chip-row wrap" id="talks-source-chips-edu">
+          <button class="chip active" data-source="college_bound">🎓 美本申请全攻略 (College-Bound Kid)</button>
+          <button class="chip" data-source="college_process">🏛️ 大学招生官一线访谈</button>
+          <button class="chip" data-source="voa_edu">📖 VOA 慢速美国教育与校园</button>
+          <button class="chip" data-source="parenting">👨‍👩‍👧 Good Inside 科学育儿英语</button>
         </div>
-        <div id="talks-list" class="card-grid"></div>
+
+        <div class="sub-heading">👑 人物传记 & 历史英文电台</div>
+        <div class="chip-row wrap" id="talks-source-chips-bio">
+          <button class="chip" data-source="great_lives">👑 BBC 伟大人物传记 (Great Lives)</button>
+          <button class="chip" data-source="voa_bio">🌟 VOA 慢速杰出人物传记</button>
+          <button class="chip" data-source="us_history">🇺🇸 美国历史故事 (American History Tellers)</button>
+          <button class="chip" data-source="rest_history">🌍 The Rest Is History 热门历史</button>
+          <button class="chip" data-source="history">🏛️ 罗马史经典播客</button>
+        </div>
+
+        <div class="sub-heading">📻 美国生活百科电台 & 演讲培训</div>
+        <div class="chip-row wrap" id="talks-source-chips-life">
+          <button class="chip" data-source="life_kit">🛠️ NPR Life Kit 美国生活百科</button>
+          <button class="chip" data-source="npr_upfirst">☀️ NPR Up First 12分钟晨间电台</button>
+          <button class="chip" data-source="ted">🎤 TED Talks Daily 每日演讲</button>
+          <button class="chip" data-source="bbc6min">🎓 BBC 6 Minute English</button>
+          <button class="chip" data-source="voa_stories">📖 VOA 慢速美国短篇故事</button>
+        </div>
+
+        <div id="talks-list" class="card-grid" style="margin-top:14px"></div>
       </div>
 
       <!-- Sub-panel: Custom Text / TXT Book Import -->
@@ -277,6 +298,11 @@
       <div id="coach-key-warning" class="warning-banner hidden">
         <span>🔑 需要填入免费的 Google AI Studio API Key 才能开启实时 AI 口语对话与翻译（不花钱、不用绑卡）。</span>
         <button id="btn-open-settings-from-coach" class="btn-accent small">去填写（1分钟搞定）</button>
+      </div>
+
+      <div class="hint-banner">
+        <span>📱 想用手机 <strong>Gemini App（Gemini Live）</strong> 像打电话一样零延迟狂练口语？一键复制专属「美国生活口语教练 Gem 设定词」粘到 Gemini 即可！</span>
+        <button id="btn-copy-gem-prompt" class="btn-accent small">📋 一键复制 Gemini Live 专属设定词</button>
       </div>
 
       <div class="coach-layout">
