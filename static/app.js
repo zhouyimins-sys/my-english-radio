@@ -11,6 +11,7 @@ const state = {
     enOnlyMode: localStorage.getItem("er_vocab_en_only") === "true",
     keepScreenOn: localStorage.getItem("er_keep_screen_on") !== "false",
     continuousMicGuard: localStorage.getItem("er_continuous_mic_guard") === "true",
+    bibleNarrator: localStorage.getItem("er_bible_narrator") || "souer",
   },
   voices: [],
   newsCategory: "all",
@@ -794,6 +795,12 @@ async function autoLoadSubtitlesIfNeeded(track, reqId) {
   document.getElementById("btn-lr-next-ch").classList.toggle("hidden", !track.bookTitle);
 
   if (!track.isOriginalAudio || (track.segments && track.segments.length)) return;
+  // Studio human-narrated Bible already has full official verse text; user can still click AI button for exact timestamps
+  if (track.skipAutoTranscribe) {
+    statusEl.textContent = "🎙️ 真人专业朗读中：浅蓝色块同步标出当前段落（点「校准-5s/+5s」可微调，或点右上角「✨ AI 生成同步字幕」获取精确时间戳）";
+    statusEl.classList.remove("hidden");
+    return;
+  }
 
   // 1. For LibriVox classic books, load exact free full text from Project Gutenberg!
   if (track.bookTitle) {
@@ -858,26 +865,44 @@ async function playSingleTrack(track) {
   await playQueue([track], 0);
 }
 
+function stopAudioImmediately() {
+  clearInterval(fadeOutAndPause._id);
+  audioEl.pause();
+  audioEl.removeAttribute("src");
+  audioEl.load();
+  audioEl.volume = 1;
+  syncPlayButtons(false);
+}
+
+function prefetchNextQueueTrack() {
+  const next = state.queue[state.queueIndex + 1];
+  if (!next || next.audioUrl || next.cachedUrl || !next.text || next._prefetching) return;
+  next._prefetching = true;
+  resolveTrackAudioUrl(next)
+    .catch(() => {})
+    .finally(() => {
+      next._prefetching = false;
+    });
+}
+
 async function playCurrentTrack() {
   const track = state.queue[state.queueIndex];
   if (!track) return;
 
-  // Monotonic token cancels any previous slower fetch so finger-tapping between programs ALWAYS switches cleanly!
+  // Immediately flush old audio buffer BEFORE any await so previous chapter can NEVER replay a single syllable!
   const reqId = ++state.playRequestId;
   state.syncOffsetSec = 0;
-  clearInterval(fadeOutAndPause._id);
-  audioEl.pause();
-  audioEl.volume = 1;
+  stopAudioImmediately();
 
   document.getElementById("mini-player").classList.remove("hidden");
   document.getElementById("mini-title").textContent = track.title;
-  document.getElementById("mini-meta").textContent = "正在切换并生成精准同步音频...";
+  document.getElementById("mini-meta").textContent = track.audioUrl ? "正在缓冲真人音频..." : "正在生成精准同步音频...";
   document.getElementById("mini-progress-fill").style.width = "0%";
   document.getElementById("seek-slider").value = 0;
   document.getElementById("player-source-badge").textContent = track.badge || "电台";
   document.getElementById("sheet-source").textContent = track.source || track.badge || "电台";
   document.getElementById("sheet-title").textContent = track.title;
-  document.getElementById("lr-progress-label").textContent = "正在加载精准同步字幕...";
+  document.getElementById("lr-progress-label").textContent = "正在加载同步字幕...";
   document.getElementById("lr-body").scrollTop = 0;
   document.getElementById("btn-lr-sync-minus").classList.toggle("hidden", !track.isOriginalAudio);
   document.getElementById("btn-lr-sync-plus").classList.toggle("hidden", !track.isOriginalAudio);
@@ -887,12 +912,10 @@ async function playCurrentTrack() {
   try {
     const url = await resolveTrackAudioUrl(track);
     if (reqId !== state.playRequestId) return; // Newer program selected while loading
-    // If TTS returned exact millisecond segments, immediately repaint synced subtitles with real timestamps!
     if (track.segments && track.segments.length) {
       renderSyncedSubtitles(track);
     }
     audioEl.src = url;
-    audioEl.load();
     audioEl.playbackRate = state.settings.speed;
     await audioEl.play();
     if (reqId !== state.playRequestId) return;
@@ -900,6 +923,8 @@ async function playCurrentTrack() {
     updateMediaSession(track);
     syncPlayButtons(true);
     autoLoadSubtitlesIfNeeded(track, reqId);
+    // Silently pre-fetch next page in background so switching pages has ZERO wait!
+    prefetchNextQueueTrack();
   } catch (err) {
     if (reqId !== state.playRequestId || err?.name === "AbortError") return;
     console.error(err);
@@ -1969,6 +1994,35 @@ async function loadBibleChapter(translation, book, chapter) {
 }
 
 function bibleDataToTracks(data) {
+  const narrator = state.settings.bibleNarrator || "souer";
+  const audioLinks = data.audio_links || {};
+  const humanUrl =
+    narrator !== "ai_sync"
+      ? audioLinks[narrator] || audioLinks.souer || audioLinks.hays || audioLinks.david || null
+      : null;
+
+  if (humanUrl) {
+    const narratorLabels = {
+      souer: "Bob Souer 真人深情朗读",
+      hays: "Barry Hays 真人朗读",
+      david: "David 真人朗读",
+    };
+    return [
+      {
+        id: `bible_human_${narrator}_${data.book.id}_${data.chapter}`,
+        type: "bible",
+        title: `${data.book.en} Chapter ${data.chapter} (${data.book.zh})`,
+        source: `现代英语圣经 · ${narratorLabels[narrator] || "真人朗读"}`,
+        badge: "真人圣经",
+        text: data.full_text,
+        audioUrl: humanUrl,
+        isOriginalAudio: true,
+        skipAutoTranscribe: true,
+        nextChapter: data.next_chapter,
+      },
+    ];
+  }
+
   const pages = splitTextIntoPages(data.full_text, 2400);
   return pages.map((pageText, idx) => ({
     id: `bible_${data.translation}_${data.book.id}_${data.chapter}_p${idx + 1}`,
@@ -1981,7 +2035,7 @@ function bibleDataToTracks(data) {
     badge: "现代圣经",
     text: pageText,
     nextChapter: idx === pages.length - 1 ? data.next_chapter : null,
-    voice: "en-US-EmmaNeural",
+    voice: "en-US-AndrewNeural",
   }));
 }
 
@@ -2804,11 +2858,40 @@ function bindEvents() {
     if (state.newsItems.length) playQueue(state.newsItems.slice(0, 5).map(newsToTrack), 0);
   });
 
+  // Helper: switch Bible chapter cleanly — if Bible audio was playing, stop old chapter IMMEDIATELY and play new chapter!
+  const switchBibleChapterAndMaybePlay = async (translation, book, chapter) => {
+    const cur = state.queue[state.queueIndex];
+    const wasPlayingBible = !audioEl.paused && cur && cur.type === "bible";
+    if (wasPlayingBible) {
+      ++state.playRequestId;
+      stopAudioImmediately();
+    }
+    const data = await loadBibleChapter(translation, book, chapter);
+    if (data && wasPlayingBible) {
+      await playBibleCurrent(data);
+    }
+  };
+
   // Bible controls
+  const narratorSel = document.getElementById("bible-narrator");
+  if (narratorSel) {
+    narratorSel.value = state.settings.bibleNarrator || "souer";
+    narratorSel.addEventListener("change", (e) => {
+      state.settings.bibleNarrator = e.target.value;
+      localStorage.setItem("er_bible_narrator", state.settings.bibleNarrator);
+      const playBtn = document.getElementById("btn-bible-play");
+      playBtn.textContent =
+        state.settings.bibleNarrator === "ai_sync" ? "▶ AI 毫秒逐句朗读本章" : "▶ 真人深情朗读本章";
+      const cur = state.queue[state.queueIndex];
+      if (!audioEl.paused && cur && cur.type === "bible" && state.currentBibleData) {
+        playBibleCurrent(state.currentBibleData);
+      }
+    });
+  }
   document.getElementById("bible-translation").addEventListener("change", (e) => {
     state.bibleState.translation = e.target.value;
     localStorage.setItem("er_bible_state", JSON.stringify(state.bibleState));
-    loadBibleChapter(state.bibleState.translation, state.bibleState.book, state.bibleState.chapter);
+    switchBibleChapterAndMaybePlay(state.bibleState.translation, state.bibleState.book, state.bibleState.chapter);
   });
   document.getElementById("bible-book").addEventListener("change", (e) => {
     state.bibleState.book = e.target.value;
@@ -2816,26 +2899,26 @@ function bindEvents() {
     populateChapterSelect();
     document.getElementById("bible-chapter").value = "1";
     localStorage.setItem("er_bible_state", JSON.stringify(state.bibleState));
-    loadBibleChapter(state.bibleState.translation, state.bibleState.book, 1);
+    switchBibleChapterAndMaybePlay(state.bibleState.translation, state.bibleState.book, 1);
   });
   document.getElementById("bible-chapter").addEventListener("change", (e) => {
     state.bibleState.chapter = parseInt(e.target.value, 10);
     localStorage.setItem("er_bible_state", JSON.stringify(state.bibleState));
-    loadBibleChapter(state.bibleState.translation, state.bibleState.book, state.bibleState.chapter);
+    switchBibleChapterAndMaybePlay(state.bibleState.translation, state.bibleState.book, state.bibleState.chapter);
   });
   document.getElementById("btn-bible-prev").addEventListener("click", () => {
     if (!state.currentBibleData?.prev_chapter) return;
     state.bibleState.chapter = state.currentBibleData.prev_chapter;
     document.getElementById("bible-chapter").value = String(state.bibleState.chapter);
     localStorage.setItem("er_bible_state", JSON.stringify(state.bibleState));
-    loadBibleChapter(state.bibleState.translation, state.bibleState.book, state.bibleState.chapter);
+    switchBibleChapterAndMaybePlay(state.bibleState.translation, state.bibleState.book, state.bibleState.chapter);
   });
   document.getElementById("btn-bible-next").addEventListener("click", () => {
     if (!state.currentBibleData?.next_chapter) return;
     state.bibleState.chapter = state.currentBibleData.next_chapter;
     document.getElementById("bible-chapter").value = String(state.bibleState.chapter);
     localStorage.setItem("er_bible_state", JSON.stringify(state.bibleState));
-    loadBibleChapter(state.bibleState.translation, state.bibleState.book, state.bibleState.chapter);
+    switchBibleChapterAndMaybePlay(state.bibleState.translation, state.bibleState.book, state.bibleState.chapter);
   });
   document.getElementById("btn-bible-play").addEventListener("click", () => playBibleCurrent());
   document.getElementById("btn-bible-cache").addEventListener("click", () => {

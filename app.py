@@ -61,6 +61,7 @@ HTTP_HEADERS = {
 }
 
 ALLOWED_PROXY_DOMAINS = (
+    "helloao.org",
     "archive.org",
     "librivox.org",
     "npr.org",
@@ -368,7 +369,23 @@ async def get_bible_chapter(
 
     verses = _extract_bible_verses(data)
     plain_sentences = [v["text"] for v in verses if v.get("text")]
-    full_text = f"{book_meta['en']}, Chapter {chapter}. " + " ".join(plain_sentences)
+    full_text = f"{book_meta['en']}, Chapter {chapter}.\n\n" + "\n\n".join(plain_sentences)
+
+    # Extract free studio human-narrated MP3 links (e.g., Bob Souer, Barry Hays, David for BSB)
+    raw_audio_links = data.get("thisChapterAudioLinks") or {}
+    audio_links = {
+        k: v for k, v in raw_audio_links.items() if isinstance(v, str) and v.startswith("http")
+    }
+    # If user picked WEB/ENGWEBP (which may lack studio audio), also grab BSB studio human audio links cleanly
+    if not audio_links and translation != "BSB":
+        try:
+            bsb_data = await fetch_json(f"https://bible.helloao.org/api/BSB/{book}/{chapter}.json", timeout=10.0)
+            bsb_links = bsb_data.get("thisChapterAudioLinks") or {}
+            audio_links = {
+                k: v for k, v in bsb_links.items() if isinstance(v, str) and v.startswith("http")
+            }
+        except Exception:
+            pass
 
     payload = {
         "translation": translation,
@@ -376,6 +393,7 @@ async def get_bible_chapter(
         "chapter": chapter,
         "verses": verses,
         "full_text": full_text,
+        "audio_links": audio_links,
         "next_chapter": chapter + 1 if chapter < book_meta["chapters"] else None,
         "prev_chapter": chapter - 1 if chapter > 1 else None,
     }
@@ -608,7 +626,9 @@ async def _generate_tts_file(text: str, voice: str, rate: str) -> Path:
 
 async def _generate_tts_timed(text: str, voice: str, rate: str) -> tuple[bytes, list[dict[str, Any]]]:
     """Synthesize natural neural MP3 AND capture exact millisecond SentenceBoundary timestamps."""
-    clean_text = re.sub(r"\s+", " ", text).strip()
+    # Preserve paragraph breaks so Edge TTS pauses naturally between verses/paragraphs instead of rushing
+    clean_text = re.sub(r"[ \t]+", " ", text).strip()
+    clean_text = re.sub(r"\n{3,}", "\n\n", clean_text)
     if not clean_text:
         raise HTTPException(status_code=400, detail="Text is empty")
     if len(clean_text) > 5000:

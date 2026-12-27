@@ -1,4 +1,4 @@
-const APP_CACHE = "english-radio-shell-v8";
+const APP_CACHE = "english-radio-shell-v9";
 const OFFLINE_AUDIO_CACHE = "english-radio-offline-audio-v1";
 const SHELL_ASSETS = [
   "/",
