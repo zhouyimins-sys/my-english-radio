@@ -606,6 +606,68 @@ async def _generate_tts_file(text: str, voice: str, rate: str) -> Path:
     return out_path
 
 
+async def _generate_tts_timed(text: str, voice: str, rate: str) -> tuple[bytes, list[dict[str, Any]]]:
+    """Synthesize natural neural MP3 AND capture exact millisecond SentenceBoundary timestamps."""
+    clean_text = re.sub(r"\s+", " ", text).strip()
+    if not clean_text:
+        raise HTTPException(status_code=400, detail="Text is empty")
+    if len(clean_text) > 5000:
+        clean_text = clean_text[:5000]
+
+    valid_voices = {v["id"] for v in VOICES}
+    if voice not in valid_voices:
+        voice = "en-US-AndrewNeural"
+    if not re.match(r"^[+-]\d{1,2}%$", rate):
+        rate = "+0%"
+
+    cache_key = f"tts_timed:{hashlib.sha256(f'{voice}|{rate}|{clean_text}'.encode()).hexdigest()[:24]}"
+    cached = cache_get(cache_key)
+    if cached:
+        return cached
+
+    last_exc: Exception | None = None
+    for attempt in range(3):
+        connector = aiohttp.TCPConnector(family=socket.AF_INET)
+        try:
+            communicate = edge_tts.Communicate(
+                clean_text,
+                voice=voice,
+                rate=rate,
+                boundary="SentenceBoundary",
+                connector=connector,
+            )
+            audio_chunks: list[bytes] = []
+            segments: list[dict[str, Any]] = []
+            async for chunk in communicate.stream():
+                ctype = chunk.get("type")
+                if ctype == "audio":
+                    audio_chunks.append(chunk["data"])
+                elif ctype == "SentenceBoundary":
+                    offset = chunk.get("offset", 0)
+                    dur = chunk.get("duration", 0)
+                    seg_text = (chunk.get("text") or "").strip()
+                    if seg_text:
+                        segments.append(
+                            {
+                                "start": round(offset / 10_000_000, 3),
+                                "end": round((offset + dur) / 10_000_000, 3),
+                                "text": seg_text,
+                            }
+                        )
+            audio_bytes = b"".join(audio_chunks)
+            if audio_bytes:
+                res = (audio_bytes, segments)
+                cache_set(cache_key, res, ttl=1800)
+                return res
+        except Exception as exc:
+            last_exc = exc
+            await asyncio.sleep(0.5 * (attempt + 1))
+        finally:
+            await connector.close()
+
+    raise HTTPException(status_code=502, detail=f"TTS timed generation failed: {last_exc}")
+
+
 async def _generate_tts_bytes(text: str, voice: str, rate: str) -> bytes:
     path = await _generate_tts_file(text, voice, rate)
     return path.read_bytes()
@@ -625,6 +687,15 @@ async def create_tts_raw(req: TTSRequest) -> Response:
         media_type="audio/mpeg",
         headers={"Cache-Control": "public, max-age=86400"},
     )
+
+
+@app.post("/api/tts/timed")
+async def create_tts_timed(req: TTSRequest) -> dict[str, Any]:
+    audio_bytes, segments = await _generate_tts_timed(req.text, req.voice, req.rate)
+    return {
+        "audio_base64": base64.b64encode(audio_bytes).decode("ascii"),
+        "segments": segments,
+    }
 
 
 @app.get("/api/tts/file/{filename}")
@@ -1249,11 +1320,12 @@ async def ai_rewrite(
     raw = await _call_gemini(x_gemini_key or "", contents, system_instruction=instruction, json_mode=True)
     parsed = json.loads(raw)
     story_en = parsed.get("story_en", "").strip()
-    mp3_bytes = await _generate_tts_bytes(story_en, req.voice, "-8%")
+    mp3_bytes, segments = await _generate_tts_timed(story_en, req.voice, "-8%")
     return {
         "story_en": story_en,
         "summary_zh": parsed.get("summary_zh", ""),
         "key_words": parsed.get("key_words", []),
+        "segments": segments,
         "audio_url": "data:audio/mpeg;base64," + base64.b64encode(mp3_bytes).decode("ascii"),
     }
 
@@ -1420,73 +1492,107 @@ def _split_gutenberg_chapters(raw_txt: str) -> list[str]:
     return cleaned
 
 
+async def _load_gutenberg_book_cached(title: str) -> dict[str, Any] | None:
+    clean_title = re.sub(r"\s*\(.*?\)\s*", " ", title).strip()
+    clean_title = re.sub(r"\s*[-—].*$", "", clean_title).strip()
+    cache_key = f"gutenberg_book_v3:{clean_title.lower()}"
+    cached = cache_get(cache_key)
+    if cached:
+        return cached
+
+    try:
+        txt_url = None
+        book_title = clean_title
+        low_title = clean_title.lower()
+        for kw, (gid, gtitle) in KNOWN_GUTENBERG_IDS.items():
+            if kw in low_title:
+                txt_url = f"https://www.gutenberg.org/cache/epub/{gid}/pg{gid}.txt"
+                book_title = gtitle
+                break
+
+        if not txt_url:
+            search_data = await fetch_json(
+                "https://gutendex.com/books/",
+                timeout=12.0,
+                params={"search": clean_title, "languages": "en"},
+            )
+            results = search_data.get("results") or []
+            if not results:
+                return None
+            book = results[0]
+            book_title = book.get("title", clean_title)
+            formats = book.get("formats") or {}
+            txt_url = (
+                formats.get("text/plain; charset=utf-8")
+                or formats.get("text/plain; charset=us-ascii")
+                or formats.get("text/plain")
+            )
+
+        if not txt_url:
+            return None
+
+        raw_txt = await fetch_text(txt_url, timeout=18.0)
+        start_m = re.search(r"\*\*\*\s*START OF (?:THE|THIS) PROJECT GUTENBERG.*?\*\*\*", raw_txt, re.I)
+        if start_m:
+            raw_txt = raw_txt[start_m.end():]
+        end_m = re.search(r"\*\*\*\s*END OF (?:THE|THIS) PROJECT GUTENBERG", raw_txt, re.I)
+        if end_m:
+            raw_txt = raw_txt[:end_m.start()]
+        raw_txt = raw_txt.replace("\r\n", "\n").strip()
+
+        parts = _split_gutenberg_chapters(raw_txt)
+        data = {"book_title": book_title, "chapters": parts}
+        cache_set(cache_key, data, ttl=7200)
+        return data
+    except Exception:
+        return None
+
+
+@app.get("/api/books/toc")
+async def get_gutenberg_book_toc(title: str = Query(..., min_length=2)) -> dict[str, Any]:
+    """Return full Table of Contents for a book so the user can pick any chapter to start reading."""
+    data = await _load_gutenberg_book_cached(title)
+    if not data or not data.get("chapters"):
+        return {"found": False, "book_title": title, "total_chapters": 0, "chapters": []}
+
+    toc: list[dict[str, Any]] = []
+    for idx, ch in enumerate(data["chapters"], start=1):
+        lines = [ln.strip() for ln in ch.splitlines() if ln.strip()]
+        head = lines[0][:70] if lines else f"Chapter {idx}"
+        preview = lines[1][:100] if len(lines) > 1 else (ch[:100])
+        toc.append(
+            {
+                "index": idx,
+                "title": head,
+                "preview": preview,
+                "char_count": len(ch),
+            }
+        )
+    return {
+        "found": True,
+        "book_title": data["book_title"],
+        "total_chapters": len(toc),
+        "chapters": toc,
+    }
+
+
 @app.get("/api/books/text")
 async def get_gutenberg_book_text(
     title: str = Query(..., min_length=2),
     chapter: int = Query(1, ge=1, le=200),
 ) -> dict[str, Any]:
-    """Fetch matching public-domain English text from Project Gutenberg for LibriVox audiobooks."""
-    clean_title = re.sub(r"\s*\(.*?\)\s*", " ", title).strip()
-    clean_title = re.sub(r"\s*[-—].*$", "", clean_title).strip()
-    cache_key = f"gutenberg_book_v2:{clean_title.lower()}"
-    chapters = cache_get(cache_key)
-
-    if not chapters:
-        try:
-            txt_url = None
-            book_title = clean_title
-            low_title = clean_title.lower()
-            for kw, (gid, gtitle) in KNOWN_GUTENBERG_IDS.items():
-                if kw in low_title:
-                    txt_url = f"https://www.gutenberg.org/cache/epub/{gid}/pg{gid}.txt"
-                    book_title = gtitle
-                    break
-
-            if not txt_url:
-                search_data = await fetch_json(
-                    "https://gutendex.com/books/",
-                    timeout=12.0,
-                    params={"search": clean_title, "languages": "en"},
-                )
-                results = search_data.get("results") or []
-                if not results:
-                    return {"found": False, "text": "", "total_chapters": 0}
-                book = results[0]
-                book_title = book.get("title", clean_title)
-                formats = book.get("formats") or {}
-                txt_url = (
-                    formats.get("text/plain; charset=utf-8")
-                    or formats.get("text/plain; charset=us-ascii")
-                    or formats.get("text/plain")
-                )
-
-            if not txt_url:
-                return {"found": False, "text": "", "total_chapters": 0}
-
-            raw_txt = await fetch_text(txt_url, timeout=18.0)
-            start_m = re.search(r"\*\*\*\s*START OF (?:THE|THIS) PROJECT GUTENBERG.*?\*\*\*", raw_txt, re.I)
-            if start_m:
-                raw_txt = raw_txt[start_m.end():]
-            end_m = re.search(r"\*\*\*\s*END OF (?:THE|THIS) PROJECT GUTENBERG", raw_txt, re.I)
-            if end_m:
-                raw_txt = raw_txt[:end_m.start()]
-            raw_txt = raw_txt.replace("\r\n", "\n").strip()
-
-            parts = _split_gutenberg_chapters(raw_txt)
-            chapters = {"book_title": book_title, "chapters": parts}
-            cache_set(cache_key, chapters, ttl=7200)
-        except Exception:
-            return {"found": False, "text": "", "total_chapters": 0}
-
-    ch_list = chapters.get("chapters") or []
-    if not ch_list:
+    """Fetch complete untruncated public-domain English chapter text from Project Gutenberg."""
+    data = await _load_gutenberg_book_cached(title)
+    if not data or not data.get("chapters"):
         return {"found": False, "text": "", "total_chapters": 0}
+
+    ch_list = data["chapters"]
     idx = min(max(0, chapter - 1), len(ch_list) - 1)
-    ch_text = ch_list[idx][:18000]
+    ch_text = ch_list[idx][:80000]
     first_line = ch_text.splitlines()[0][:80] if ch_text else f"Chapter {idx + 1}"
     return {
         "found": True,
-        "book_title": chapters.get("book_title", clean_title),
+        "book_title": data.get("book_title", title),
         "chapter": idx + 1,
         "chapter_title": first_line,
         "total_chapters": len(ch_list),

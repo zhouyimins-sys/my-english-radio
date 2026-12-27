@@ -113,6 +113,8 @@
         <div class="bar-actions">
           <button id="btn-lr-prev-ch" class="btn-ghost small hidden" title="如果原版文字章号差1节，点这里微调">◀ 上一章文字</button>
           <button id="btn-lr-next-ch" class="btn-ghost small hidden" title="切换到下一章原版文字">下一章文字 ▶</button>
+          <button id="btn-lr-sync-minus" class="btn-ghost small hidden" title="高亮慢了点？往前调 5 秒">⏪ 校准-5s</button>
+          <button id="btn-lr-sync-plus" class="btn-ghost small hidden" title="高亮快了点？往后调 5 秒">校准+5s ⏩</button>
           <button id="btn-lr-page-up" class="btn-ghost small">▲ 上一页</button>
           <button id="btn-lr-page-down" class="btn-ghost small">下一页 ▼</button>
         </div>
@@ -179,13 +181,25 @@
           </label>
         </div>
         <div class="bible-action-row">
-          <button id="btn-bible-play" class="btn-primary">▶ 朗读本章（自然美音）</button>
+          <button id="btn-bible-play" class="btn-primary">▶ 精准同步朗读本章</button>
           <button id="btn-bible-bedtime" class="btn-accent">🌙 AI 睡前现代故事版</button>
-          <button id="btn-bible-cache" class="btn-ghost">✈️ 离线缓存本章</button>
+          <button id="btn-bible-toc-toggle" class="btn-ghost">📑 展开 66 卷目录</button>
+          <button id="btn-bible-cache" class="btn-ghost">✈️ 离线缓存</button>
           <label class="toggle-label">
             <input type="checkbox" id="bible-auto-next" checked />
             <span>播完自动接下一章</span>
           </label>
+        </div>
+
+        <div id="bible-toc-panel" class="bible-toc-panel hidden">
+          <div class="sub-heading" style="margin-top:10px">📜 旧约 (Old Testament · 39 卷)</div>
+          <div id="bible-toc-ot" class="toc-grid"></div>
+          <div class="sub-heading">✝️ 新约 (New Testament · 27 卷)</div>
+          <div id="bible-toc-nt" class="toc-grid"></div>
+          <div id="bible-toc-chapters-wrap" class="hidden" style="margin-top:12px">
+            <div class="sub-heading" id="bible-toc-ch-title">选择章节</div>
+            <div id="bible-toc-chapters" class="toc-ch-grid"></div>
+          </div>
         </div>
       </div>
 
