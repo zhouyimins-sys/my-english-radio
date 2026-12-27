@@ -1,13 +1,3 @@
----
-title: My English Radio
-emoji: 🎧
-colorFrom: blue
-colorTo: yellow
-sdk: docker
-app_port: 7860
-pinned: false
----
-
 # My English Radio · 个人英文电台与口语助手
 
 专为在美国生活、希望提升日常听力和口语打造的 **100% 免费** 个人英文电台与 AI 口语伴侣，全面适配 **Windows 电脑 + iPhone（Safari / 锁屏播放 / AirPods / 车载蓝牙 / 蓝牙音箱）**。
