@@ -1301,6 +1301,20 @@ async def ai_transcribe_audio(
     return payload
 
 
+KNOWN_GUTENBERG_IDS: dict[str, tuple[int, str]] = {
+    "monte cristo": (1184, "The Count of Monte Cristo"),
+    "benjamin franklin": (20203, "The Autobiography of Benjamin Franklin"),
+    "short history of the world": (35461, "A Short History of the World"),
+    "great gatsby": (64317, "The Great Gatsby"),
+    "frederick douglass": (23, "Narrative of the Life of Frederick Douglass"),
+    "story of my life": (2397, "The Story of My Life"),
+    "sherlock holmes": (1661, "The Adventures of Sherlock Holmes"),
+    "treasure island": (120, "Treasure Island"),
+    "art of war": (132, "The Art of War"),
+    "abraham lincoln": (6812, "Abraham Lincoln"),
+}
+
+
 @app.get("/api/books/text")
 async def get_gutenberg_book_text(
     title: str = Query(..., min_length=2),
@@ -1314,22 +1328,33 @@ async def get_gutenberg_book_text(
 
     if not chapters:
         try:
-            search_data = await fetch_json(
-                "https://gutendex.com/books/",
-                timeout=12.0,
-                params={"search": clean_title, "languages": "en"},
-            )
-            results = search_data.get("results") or []
-            if not results:
-                return {"found": False, "text": "", "total_chapters": 0}
+            txt_url = None
+            book_title = clean_title
+            low_title = clean_title.lower()
+            for kw, (gid, gtitle) in KNOWN_GUTENBERG_IDS.items():
+                if kw in low_title:
+                    txt_url = f"https://www.gutenberg.org/cache/epub/{gid}/pg{gid}.txt"
+                    book_title = gtitle
+                    break
 
-            book = results[0]
-            formats = book.get("formats") or {}
-            txt_url = (
-                formats.get("text/plain; charset=utf-8")
-                or formats.get("text/plain; charset=us-ascii")
-                or formats.get("text/plain")
-            )
+            if not txt_url:
+                search_data = await fetch_json(
+                    "https://gutendex.com/books/",
+                    timeout=12.0,
+                    params={"search": clean_title, "languages": "en"},
+                )
+                results = search_data.get("results") or []
+                if not results:
+                    return {"found": False, "text": "", "total_chapters": 0}
+                book = results[0]
+                book_title = book.get("title", clean_title)
+                formats = book.get("formats") or {}
+                txt_url = (
+                    formats.get("text/plain; charset=utf-8")
+                    or formats.get("text/plain; charset=us-ascii")
+                    or formats.get("text/plain")
+                )
+
             if not txt_url:
                 return {"found": False, "text": "", "total_chapters": 0}
 
@@ -1347,7 +1372,6 @@ async def get_gutenberg_book_text(
             parts = re.split(r"\n(?=(?:CHAPTER|Chapter|BOOK|PART)\s+[IVXLCDM0-9]+[\.\s:])", raw_txt)
             parts = [p.strip() for p in parts if len(p.strip()) > 350]
             if len(parts) < 3:
-                # Fallback to clean paragraph chunks
                 paras = [p.strip() for p in re.split(r"\n\s*\n", raw_txt) if p.strip()]
                 parts = []
                 buf = ""
@@ -1360,7 +1384,7 @@ async def get_gutenberg_book_text(
                 if buf:
                     parts.append(buf.strip())
 
-            chapters = {"book_title": book.get("title", clean_title), "chapters": parts[:200]}
+            chapters = {"book_title": book_title, "chapters": parts[:200]}
             cache_set(cache_key, chapters, ttl=7200)
         except Exception:
             return {"found": False, "text": "", "total_chapters": 0}
