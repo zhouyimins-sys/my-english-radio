@@ -786,10 +786,64 @@ async def define_word(
 # 7. Free Google AI Studio (Gemini) Integration: Chat, Voice Audio, Bedtime Rewrite
 # ---------------------------------------------------------------------------
 
-GEMINI_MODELS = [
+FALLBACK_GEMINI_MODELS = [
+    "gemini-flash-latest",
     "gemini-2.5-flash",
+    "gemini-2.5-flash-lite",
     "gemini-2.0-flash",
 ]
+
+
+def _rank_gemini_model(name: str) -> tuple[int, float, int]:
+    """Higher score = better choice for fast free-tier multimodal chat/JSON."""
+    low = name.lower()
+    blocked = (
+        "embedding", "imagen", "veo", "aqa", "tts", "image", "robotics",
+        "computer-use", "deep-research", "bisheng", "learnlm", "gemma",
+        "native-audio", "live", "customtools",
+    )
+    if any(b in low for b in blocked) or "gemini" not in low:
+        return (-1, 0.0, 0)
+    is_flash = 2 if "flash" in low else 1
+    m = re.search(r"gemini-(\d+(?:\.\d+)?)", low)
+    ver = float(m.group(1)) if m else 0.0
+    is_stable = 1 if ("preview" not in low and "exp" not in low) else 0
+    return (is_flash, ver, is_stable)
+
+
+async def _discover_gemini_models(api_key: str) -> list[str]:
+    cache_key = f"gemini_models:{hashlib.sha256(api_key.encode()).hexdigest()[:12]}"
+    cached = cache_get(cache_key)
+    if cached:
+        return cached
+
+    discovered: list[str] = []
+    try:
+        async with _make_async_client(timeout=12.0) as client:
+            resp = await client.get(
+                "https://generativelanguage.googleapis.com/v1beta/models",
+                params={"key": api_key.strip(), "pageSize": 100},
+            )
+            if resp.status_code == 200:
+                models = resp.json().get("models") or []
+                candidates: list[tuple[tuple[int, float, int], str]] = []
+                for m in models:
+                    methods = m.get("supportedGenerationMethods") or []
+                    if "generateContent" not in methods:
+                        continue
+                    short_name = (m.get("name") or "").replace("models/", "").strip()
+                    score = _rank_gemini_model(short_name)
+                    if score[0] > 0:
+                        candidates.append((score, short_name))
+                candidates.sort(key=lambda x: x[0], reverse=True)
+                discovered = [name for _, name in candidates[:6]]
+    except Exception:
+        discovered = []
+
+    ordered = list(dict.fromkeys(discovered + FALLBACK_GEMINI_MODELS))
+    if discovered:
+        cache_set(cache_key, ordered, ttl=3600)
+    return ordered
 
 
 async def _call_gemini(
@@ -797,9 +851,13 @@ async def _call_gemini(
     contents: list[dict[str, Any]],
     system_instruction: str | None = None,
     json_mode: bool = False,
-) -> str:
+    return_model: bool = False,
+) -> Any:
     if not api_key or len(api_key.strip()) < 10:
         raise HTTPException(status_code=401, detail="请先在右上角「设置」里填入免费的 Google AI Studio API Key")
+
+    key = api_key.strip()
+    models = await _discover_gemini_models(key)
 
     body: dict[str, Any] = {"contents": contents}
     if system_instruction:
@@ -808,10 +866,10 @@ async def _call_gemini(
         body["generationConfig"] = {"responseMimeType": "application/json"}
 
     last_err = ""
-    async with httpx.AsyncClient(timeout=35.0) as client:
-        for model in GEMINI_MODELS:
-            url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key.strip()}"
-            resp = await client.post(url, json=body)
+    async with _make_async_client(timeout=35.0) as client:
+        for model in models:
+            url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+            resp = await client.post(url, params={"key": key}, json=body)
             if resp.status_code == 200:
                 data = resp.json()
                 candidates = data.get("candidates") or []
@@ -819,12 +877,16 @@ async def _call_gemini(
                     parts = (candidates[0].get("content") or {}).get("parts") or []
                     text = "".join(p.get("text", "") for p in parts).strip()
                     if text:
-                        return text
-            last_err = f"{model}: HTTP {resp.status_code} - {resp.text[:250]}"
-            if resp.status_code in (400, 401, 403):
-                break
+                        return (text, model) if return_model else text
+            err_txt = resp.text[:300]
+            last_err = f"{model}: HTTP {resp.status_code} - {err_txt}"
+            if "API_KEY_INVALID" in err_txt or resp.status_code in (401, 403):
+                raise HTTPException(
+                    status_code=401,
+                    detail="Google API Key 无效或未启用，请检查是否复制完整（不要有多余空格），或去 aistudio.google.com/apikey 重新创建一个新 Key。",
+                )
 
-    raise HTTPException(status_code=502, detail=f"Gemini 调用失败，请检查 API Key 是否有效。详情：{last_err}")
+    raise HTTPException(status_code=502, detail=f"Gemini 暂时调用失败，请稍后重试。详情：{last_err}")
 
 
 class ChatRequest(BaseModel):
@@ -839,16 +901,21 @@ class ChatRequest(BaseModel):
 
 @app.post("/api/ai/test")
 async def ai_test_key(x_gemini_key: str | None = Header(default=None)) -> dict[str, Any]:
-    raw = await _call_gemini(
+    raw, model = await _call_gemini(
         x_gemini_key or "",
         [{"role": "user", "parts": [{"text": 'Reply with JSON only: {"ok": true, "greeting": "Hello! Your AI English radio assistant is ready."}'}]}],
         json_mode=True,
+        return_model=True,
     )
     try:
         parsed = json.loads(raw)
     except Exception:
         parsed = {"ok": True, "greeting": raw[:120]}
-    return {"ok": True, "greeting": parsed.get("greeting", "AI 连接成功！")}
+    return {
+        "ok": True,
+        "model": model,
+        "greeting": f"已连上 {model}！{parsed.get('greeting', '')}",
+    }
 
 
 class CommandRequest(BaseModel):
