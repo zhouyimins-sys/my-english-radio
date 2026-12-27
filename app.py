@@ -1207,6 +1207,177 @@ async def ai_rewrite(
     }
 
 
+class TranscribeRequest(BaseModel):
+    audio_url: str
+    title: str = ""
+
+
+@app.post("/api/ai/transcribe")
+async def ai_transcribe_audio(
+    req: TranscribeRequest,
+    x_gemini_key: str | None = Header(default=None),
+) -> dict[str, Any]:
+    """Generate timestamped English subtitles for free podcast / news MP3 streams using Gemini."""
+    if not _is_allowed_audio_url(req.audio_url):
+        raise HTTPException(status_code=403, detail="该音频地址不在允许列表内")
+    if not x_gemini_key or len(x_gemini_key.strip()) < 10:
+        raise HTTPException(status_code=401, detail="生成原声播客字幕需要先在「设置」里填入免费的 Google API Key")
+
+    cache_key = f"transcribe:{hashlib.md5(req.audio_url.encode()).hexdigest()[:16]}"
+    cached = cache_get(cache_key)
+    if cached:
+        return cached
+
+    # Stream up to 7.5 MB of MP3 so 5-10 min podcasts (NPR/BBC 6 Min/VOA) transcribe fast & reliably
+    max_bytes = 7_500_000
+    chunks: list[bytes] = []
+    total = 0
+    truncated = False
+    mime = "audio/mpeg"
+    try:
+        async with _make_async_client(timeout=25.0) as client:
+            async with client.stream("GET", req.audio_url) as resp:
+                resp.raise_for_status()
+                ct = (resp.headers.get("content-type") or "").split(";")[0].strip()
+                if ct.startswith("audio/"):
+                    mime = ct
+                async for chunk in resp.aiter_bytes(chunk_size=65536):
+                    chunks.append(chunk)
+                    total += len(chunk)
+                    if total >= max_bytes:
+                        truncated = True
+                        break
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"拉取原声 MP3 失败：{exc}")
+
+    audio_bytes = b"".join(chunks)
+    if len(audio_bytes) < 1000:
+        raise HTTPException(status_code=502, detail="音频文件为空或不可访问")
+
+    b64 = base64.b64encode(audio_bytes).decode("ascii")
+    prompt = (
+        "Transcribe this English audio accurately into timestamped English subtitle segments.\n"
+        "Break into natural readable sentences or short paragraphs (about every 8-20 seconds).\n"
+        'Return strict JSON only: {"segments": [{"start": 0, "text": "..."}, {"start": 12, "text": "..."}]}\n'
+        "where 'start' is the approximate start time in integer seconds."
+    )
+    raw = await _call_gemini(
+        x_gemini_key,
+        [
+            {
+                "role": "user",
+                "parts": [
+                    {"inlineData": {"mimeType": mime, "data": b64}},
+                    {"text": prompt},
+                ],
+            }
+        ],
+        json_mode=True,
+    )
+    try:
+        parsed = json.loads(raw)
+        segments = parsed.get("segments") or []
+    except Exception:
+        segments = [{"start": 0, "text": raw}]
+
+    clean_segments: list[dict[str, Any]] = []
+    for seg in segments:
+        if isinstance(seg, dict) and seg.get("text"):
+            try:
+                st = int(float(seg.get("start", 0)))
+            except Exception:
+                st = 0
+            clean_segments.append({"start": max(0, st), "text": str(seg["text"]).strip()})
+
+    full_text = " ".join(s["text"] for s in clean_segments)
+    payload = {
+        "title": req.title,
+        "truncated": truncated,
+        "segments": clean_segments,
+        "text": full_text,
+    }
+    if clean_segments:
+        cache_set(cache_key, payload, ttl=3600)
+    return payload
+
+
+@app.get("/api/books/text")
+async def get_gutenberg_book_text(
+    title: str = Query(..., min_length=2),
+    chapter: int = Query(1, ge=1, le=200),
+) -> dict[str, Any]:
+    """Fetch matching public-domain English text from Project Gutenberg for LibriVox audiobooks."""
+    clean_title = re.sub(r"\s*\(.*?\)\s*", " ", title).strip()
+    clean_title = re.sub(r"\s*[-—].*$", "", clean_title).strip()
+    cache_key = f"gutenberg_book:{clean_title.lower()}"
+    chapters = cache_get(cache_key)
+
+    if not chapters:
+        try:
+            search_data = await fetch_json(
+                "https://gutendex.com/books/",
+                timeout=12.0,
+                params={"search": clean_title, "languages": "en"},
+            )
+            results = search_data.get("results") or []
+            if not results:
+                return {"found": False, "text": "", "total_chapters": 0}
+
+            book = results[0]
+            formats = book.get("formats") or {}
+            txt_url = (
+                formats.get("text/plain; charset=utf-8")
+                or formats.get("text/plain; charset=us-ascii")
+                or formats.get("text/plain")
+            )
+            if not txt_url:
+                return {"found": False, "text": "", "total_chapters": 0}
+
+            raw_txt = await fetch_text(txt_url, timeout=18.0)
+            # Strip Project Gutenberg boilerplate header/footer
+            start_m = re.search(r"\*\*\*\s*START OF (?:THE|THIS) PROJECT GUTENBERG.*?\*\*\*", raw_txt, re.I)
+            if start_m:
+                raw_txt = raw_txt[start_m.end():]
+            end_m = re.search(r"\*\*\*\s*END OF (?:THE|THIS) PROJECT GUTENBERG", raw_txt, re.I)
+            if end_m:
+                raw_txt = raw_txt[:end_m.start()]
+            raw_txt = raw_txt.replace("\r\n", "\n").strip()
+
+            # Split into chapters by CHAPTER heading if available, otherwise clean ~5500-char chunks
+            parts = re.split(r"\n(?=(?:CHAPTER|Chapter|BOOK|PART)\s+[IVXLCDM0-9]+[\.\s:])", raw_txt)
+            parts = [p.strip() for p in parts if len(p.strip()) > 350]
+            if len(parts) < 3:
+                # Fallback to clean paragraph chunks
+                paras = [p.strip() for p in re.split(r"\n\s*\n", raw_txt) if p.strip()]
+                parts = []
+                buf = ""
+                for p in paras:
+                    if len(buf) + len(p) > 5500 and buf:
+                        parts.append(buf.strip())
+                        buf = p
+                    else:
+                        buf = (buf + "\n\n" + p).strip()
+                if buf:
+                    parts.append(buf.strip())
+
+            chapters = {"book_title": book.get("title", clean_title), "chapters": parts[:200]}
+            cache_set(cache_key, chapters, ttl=7200)
+        except Exception:
+            return {"found": False, "text": "", "total_chapters": 0}
+
+    ch_list = chapters.get("chapters") or []
+    if not ch_list:
+        return {"found": False, "text": "", "total_chapters": 0}
+    idx = min(max(0, chapter - 1), len(ch_list) - 1)
+    return {
+        "found": True,
+        "book_title": chapters.get("book_title", clean_title),
+        "chapter": idx + 1,
+        "total_chapters": len(ch_list),
+        "text": ch_list[idx][:12000],
+    }
+
+
 # ---------------------------------------------------------------------------
 # Static Frontend & PWA Routes
 # ---------------------------------------------------------------------------

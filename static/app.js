@@ -40,7 +40,16 @@ const state = {
   directorRecorder: null,
   directorChunks: [],
   isDirectorRecording: false,
+  vadCleanup: null,
   liveReaderCollapsed: false,
+  activeSubSegments: [],
+  activeSubIndex: -1,
+  sleepGuardEnabled: false,
+  sleepGuardIdleMinutes: 20,
+  lastUserActivity: Date.now(),
+  sleepGuardCheckId: null,
+  sleepGuardCountdownId: null,
+  sleepGuardPromptOpen: false,
 };
 
 const audioEl = document.getElementById("global-audio");
@@ -316,6 +325,9 @@ async function executeDirectorAction(res) {
             badge: "有声书",
             text: best.description || "",
             audioUrl: t.audio_url,
+            isOriginalAudio: true,
+            bookTitle: best.title,
+            chapterIndex: t.index,
           }));
           await playQueue(queueTracks, 0);
           showToast(`🎧 开始播放：${best.title}（共 ${tracksRes.tracks.length} 节）`);
@@ -362,62 +374,349 @@ async function executeDirectorAction(res) {
   }
 }
 
+// ==================== Hands-Free Voice (Auto-Send on Silence) & iOS Audio Unlock ====================
+
+function unlockAudioElement() {
+  // Unlock <audio> on iOS Safari during user tap so async playback after AI responds starts automatically!
+  try {
+    if (!audioEl.src) {
+      audioEl.src =
+        "data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA";
+      audioEl.volume = 0;
+      const p = audioEl.play();
+      if (p && typeof p.then === "function") {
+        p.then(() => {
+          audioEl.pause();
+          audioEl.volume = 1;
+        }).catch(() => {
+          audioEl.volume = 1;
+        });
+      }
+    }
+  } catch (e) {}
+}
+
+async function startSmartVoiceRecorder({ btn, labelEl, idleLabel, onAudioReady }) {
+  unlockAudioElement();
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+    showToast("当前浏览器不支持麦克风权限，请直接打字或在 HTTPS 网页中使用", 4000);
+    return null;
+  }
+
+  audioEl.pause();
+  const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+  const candidates = ["audio/webm;codecs=opus", "audio/webm", "audio/mp4", "audio/aac"];
+  const chosenMime =
+    candidates.find((m) => MediaRecorder.isTypeSupported && MediaRecorder.isTypeSupported(m)) || "";
+
+  const chunks = [];
+  const rec = chosenMime
+    ? new MediaRecorder(stream, { mimeType: chosenMime })
+    : new MediaRecorder(stream);
+
+  let audioCtx = null;
+  let vadTimer = null;
+  let maxTimer = null;
+  let speechDetected = false;
+  let silentFrames = 0;
+  let stopped = false;
+
+  const stopRecordingCleanly = () => {
+    if (stopped) return;
+    stopped = true;
+    clearInterval(vadTimer);
+    clearTimeout(maxTimer);
+    if (audioCtx) {
+      audioCtx.close().catch(() => {});
+      audioCtx = null;
+    }
+    btn.classList.remove("recording");
+    labelEl.textContent = "识别中...";
+    if (rec.state !== "inactive") {
+      try {
+        rec.stop();
+      } catch (e) {}
+    }
+  };
+
+  rec.ondataavailable = (e) => {
+    if (e.data && e.data.size > 0) chunks.push(e.data);
+  };
+
+  rec.onstop = () => {
+    stream.getTracks().forEach((t) => t.stop());
+    const blob = new Blob(chunks, { type: rec.mimeType || chosenMime || "audio/mp4" });
+    if (blob.size < 400) {
+      labelEl.textContent = idleLabel;
+      showToast("没有听到声音，请重试");
+      return;
+    }
+    const reader = new FileReader();
+    reader.onloadend = async () => {
+      const base64 = String(reader.result || "").split(",")[1];
+      labelEl.textContent = idleLabel;
+      if (base64) {
+        await onAudioReady(base64, blob.type || "audio/mp4");
+      }
+    };
+    reader.readAsDataURL(blob);
+  };
+
+  // Auto-detect silence (1.5s after you stop speaking -> auto-send with zero second click!)
+  try {
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    if (AudioCtx) {
+      audioCtx = new AudioCtx();
+      const source = audioCtx.createMediaStreamSource(stream);
+      const analyser = audioCtx.createAnalyser();
+      analyser.fftSize = 1024;
+      source.connect(analyser);
+      const buf = new Float32Array(analyser.fftSize);
+      let speechFrames = 0;
+
+      vadTimer = setInterval(() => {
+        analyser.getFloatTimeDomainData(buf);
+        let sum = 0;
+        for (let i = 0; i < buf.length; i++) sum += buf[i] * buf[i];
+        const rms = Math.sqrt(sum / buf.length);
+
+        if (rms > 0.018) {
+          speechFrames += 1;
+          silentFrames = 0;
+          if (speechFrames >= 2) {
+            speechDetected = true;
+            labelEl.textContent = "在听（说完自动发）";
+          }
+        } else if (speechDetected) {
+          silentFrames += 1;
+          // 15 ticks * 100ms = 1.5 seconds of silence after speaking -> auto send!
+          if (silentFrames >= 15) {
+            stopRecordingCleanly();
+          }
+        }
+      }, 100);
+    }
+  } catch (e) {}
+
+  // Safety cap: auto-stop after 12 seconds max
+  maxTimer = setTimeout(() => stopRecordingCleanly(), 12000);
+
+  rec.start();
+  btn.classList.add("recording");
+  labelEl.textContent = "请说话（说完自动发）";
+  return { stop: stopRecordingCleanly };
+}
+
 async function toggleDirectorMic() {
   const btn = document.getElementById("btn-director-mic");
   const label = document.getElementById("director-mic-label");
 
   if (state.isDirectorRecording && state.directorRecorder) {
-    state.directorRecorder.stop();
     state.isDirectorRecording = false;
-    btn.classList.remove("recording");
-    label.textContent = "处理中...";
-    return;
-  }
-
-  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-    showToast("当前浏览器不支持麦克风权限，请直接打字或在 HTTPS 网页中使用", 4000);
+    state.directorRecorder.stop();
+    state.directorRecorder = null;
     return;
   }
 
   try {
-    audioEl.pause();
-    const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-    const candidates = ["audio/webm;codecs=opus", "audio/webm", "audio/mp4", "audio/aac"];
-    const chosenMime = candidates.find((m) => MediaRecorder.isTypeSupported && MediaRecorder.isTypeSupported(m)) || "";
-
-    state.directorChunks = [];
-    const rec = chosenMime ? new MediaRecorder(stream, { mimeType: chosenMime }) : new MediaRecorder(stream);
-    state.directorRecorder = rec;
-
-    rec.ondataavailable = (e) => {
-      if (e.data && e.data.size > 0) state.directorChunks.push(e.data);
-    };
-
-    rec.onstop = () => {
-      stream.getTracks().forEach((t) => t.stop());
-      const blob = new Blob(state.directorChunks, { type: rec.mimeType || chosenMime || "audio/mp4" });
-      const reader = new FileReader();
-      reader.onloadend = async () => {
-        const base64 = String(reader.result || "").split(",")[1];
-        label.textContent = "说话点播";
-        if (base64) {
-          await sendDirectorCommand({ audioBase64: base64, audioMime: blob.type || "audio/mp4" });
-        }
-      };
-      reader.readAsDataURL(blob);
-    };
-
-    rec.start();
     state.isDirectorRecording = true;
-    btn.classList.add("recording");
-    label.textContent = "在听 · 点我发送";
+    state.directorRecorder = await startSmartVoiceRecorder({
+      btn,
+      labelEl: label,
+      idleLabel: "说话点播",
+      onAudioReady: async (base64, mime) => {
+        state.isDirectorRecording = false;
+        state.directorRecorder = null;
+        await sendDirectorCommand({ audioBase64: base64, audioMime: mime });
+      },
+    });
+    if (!state.directorRecorder) state.isDirectorRecording = false;
   } catch (err) {
-    showToast(`无法开启麦克风：${err.message}`, 3500);
+    state.isDirectorRecording = false;
+    state.directorRecorder = null;
+    btn.classList.remove("recording");
     label.textContent = "说话点播";
+    showToast(`无法开启麦克风：${err.message}`, 3500);
   }
 }
 
-// ==================== Global Audio Player & Always-Visible Live Reader ====================
+// ==================== Global Audio Player & Synced Subtitles ====================
+
+function buildSubtitleSegments(track) {
+  if (Array.isArray(track.segments) && track.segments.length) {
+    return track.segments.map((s) => ({ start: s.start, text: s.text, timed: true }));
+  }
+  const raw = (track.text || "").trim();
+  if (!raw) return [];
+  // Split into clean readable sentences / paragraphs for proportional synced highlighting
+  const pieces = raw
+    .split(/(?<=[.!?。！？])\s+|\n+/)
+    .map((s) => s.trim())
+    .filter((s) => s.length > 0);
+  const totalChars = pieces.reduce((acc, s) => acc + s.length, 0) || 1;
+  let running = 0;
+  return pieces.map((text) => {
+    const ratioStart = running / totalChars;
+    running += text.length;
+    const ratioEnd = running / totalChars;
+    return { text, ratioStart, ratioEnd, timed: false };
+  });
+}
+
+function renderSyncedSubtitles(track) {
+  const segs = buildSubtitleSegments(track);
+  state.activeSubSegments = segs;
+  state.activeSubIndex = -1;
+
+  const html = segs.length
+    ? segs
+        .map((seg, idx) => {
+          const timeBadge = seg.timed
+            ? `<span class="seg-time" data-seek-sec="${seg.start}">${formatTime(seg.start)}</span>`
+            : `<span class="seg-time" data-seek-ratio="${seg.ratioStart.toFixed(4)}">♪ ${idx + 1}</span>`;
+          return `<div class="sub-seg" data-sub-idx="${idx}">${timeBadge}${renderInteractiveEnglish(seg.text)}</div>`;
+        })
+        .join("")
+    : '<p class="hint-text">正在准备字幕中…（支持 iPhone 锁屏与蓝牙播放，也可点右上角「✨ AI 生成同步字幕」）</p>';
+
+  document.getElementById("lr-text").innerHTML = html;
+  document.getElementById("sheet-transcript").innerHTML = html;
+
+  [document.getElementById("lr-text"), document.getElementById("sheet-transcript")].forEach((box) => {
+    box.querySelectorAll(".seg-time").forEach((badge) => {
+      badge.addEventListener("click", (e) => {
+        e.stopPropagation();
+        if (badge.dataset.seekSec !== undefined) {
+          audioEl.currentTime = parseFloat(badge.dataset.seekSec);
+        } else if (badge.dataset.seekRatio !== undefined && audioEl.duration) {
+          audioEl.currentTime = parseFloat(badge.dataset.seekRatio) * audioEl.duration;
+        }
+        audioEl.play().catch(() => {});
+      });
+    });
+  });
+}
+
+function syncActiveSubtitle(curTime, dur) {
+  const segs = state.activeSubSegments;
+  if (!segs.length) return;
+
+  let activeIdx = -1;
+  if (segs[0].timed) {
+    for (let i = 0; i < segs.length; i++) {
+      if (curTime >= segs[i].start) activeIdx = i;
+      else break;
+    }
+  } else if (dur > 0) {
+    const ratio = curTime / dur;
+    for (let i = 0; i < segs.length; i++) {
+      if (ratio >= segs[i].ratioStart && ratio <= segs[i].ratioEnd + 0.005) {
+        activeIdx = i;
+        break;
+      }
+    }
+  }
+
+  if (activeIdx === state.activeSubIndex || activeIdx < 0) return;
+  state.activeSubIndex = activeIdx;
+
+  [document.getElementById("lr-text"), document.getElementById("sheet-transcript")].forEach((box) => {
+    box.querySelectorAll(".sub-seg.active").forEach((el) => el.classList.remove("active"));
+    const target = box.querySelector(`.sub-seg[data-sub-idx="${activeIdx}"]`);
+    if (target) {
+      target.classList.add("active");
+      const container = box.closest(".live-reader-body") || box.closest(".sheet-body");
+      if (container) {
+        const offset = target.offsetTop - container.offsetTop - container.clientHeight * 0.32;
+        container.scrollTo({ top: Math.max(0, offset), behavior: "smooth" });
+      }
+    }
+  });
+}
+
+async function generateAiSubtitlesForTrack(track, silent = false) {
+  if (!track || !track.audioUrl || !/^https?:\/\//i.test(track.audioUrl)) {
+    if (!silent) showToast("当前节目已有完整同步文字");
+    return;
+  }
+  if (!state.settings.geminiKey) {
+    if (!silent) {
+      showToast("需要配置免费 Google API Key 才能自动转录原声播客字幕");
+      openSettingsModal();
+    }
+    return;
+  }
+
+  const statusEl = document.getElementById("lr-status");
+  const btn = document.getElementById("btn-lr-transcribe");
+  statusEl.textContent = "✨ 正在用 Google AI 为本期原声自动生成同步英文字幕（约 5-10 秒）...";
+  statusEl.classList.remove("hidden");
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = "生成字幕中...";
+  }
+
+  try {
+    const res = await apiPost("/api/ai/transcribe", {
+      audio_url: track.audioUrl,
+      title: track.title,
+    });
+    if (res.segments && res.segments.length) {
+      track.segments = res.segments;
+      track.text = res.text || track.text;
+      // Only repaint if this track is still the current playing track
+      if (state.queue[state.queueIndex] === track) {
+        renderSyncedSubtitles(track);
+        statusEl.textContent = res.truncated
+          ? "✅ 已自动生成同步英文字幕（前 ~10 分钟），点时间戳可回听，点单词可查双语词典"
+          : "✅ 已自动生成完整同步英文字幕，点时间戳可回听，点单词可查双语词典";
+      }
+    } else {
+      statusEl.classList.add("hidden");
+    }
+  } catch (err) {
+    statusEl.textContent = `字幕生成提示：${err.message}`;
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = "✨ AI 生成同步字幕";
+    }
+  }
+}
+
+async function autoLoadSubtitlesIfNeeded(track) {
+  const statusEl = document.getElementById("lr-status");
+  const btn = document.getElementById("btn-lr-transcribe");
+  statusEl.classList.add("hidden");
+  btn.classList.toggle("hidden", !track.isOriginalAudio);
+
+  if (!track.isOriginalAudio || (track.segments && track.segments.length)) return;
+
+  // 1. For LibriVox classic books, try fetching exact free full text from Project Gutenberg first!
+  if (track.bookTitle) {
+    statusEl.textContent = `📖 正在自动匹配《${track.bookTitle}》原版英文章节文字...`;
+    statusEl.classList.remove("hidden");
+    try {
+      const res = await apiGet(
+        `/api/books/text?title=${encodeURIComponent(track.bookTitle)}&chapter=${track.chapterIndex || 1}`
+      );
+      if (res.found && res.text && state.queue[state.queueIndex] === track) {
+        track.text = res.text;
+        renderSyncedSubtitles(track);
+        statusEl.textContent = `✅ 已载入原版英文文字（第 ${res.chapter}/${res.total_chapters} 节），点单词即查词典；点右上角可生成 AI 精确时间戳字幕`;
+        return;
+      }
+    } catch (e) {}
+  }
+
+  // 2. For original news podcasts / BBC / VOA / TED (or unmatched book), auto-transcribe with Gemini!
+  if (state.settings.geminiKey) {
+    await generateAiSubtitlesForTrack(track, true);
+  } else {
+    statusEl.textContent = "💡 提示：在「⚙️ 设置」填入免费 Google API Key 后，原声播客会自动生成同步英文字幕";
+    statusEl.classList.remove("hidden");
+  }
+}
 
 function updateMediaSession(track) {
   if (!("mediaSession" in navigator) || !track) return;
@@ -450,12 +749,9 @@ function updateLiveReaderPanel(track) {
   panel.classList.remove("hidden");
   document.getElementById("lr-badge").textContent = track.badge || "正在朗读";
   document.getElementById("lr-title").textContent = track.title;
-  const textHtml = track.text
-    ? renderInteractiveEnglish(track.text)
-    : '<p class="hint-text">本节目为原声有声书/播客音频（支持 iPhone 锁屏与蓝牙控制）。如需针对内容提问，点右上角「🗣️ 问 AI」。</p>';
-  document.getElementById("lr-text").innerHTML = textHtml;
+  renderSyncedSubtitles(track);
   document.getElementById("lr-body").classList.toggle("hidden", state.liveReaderCollapsed);
-  document.getElementById("btn-lr-toggle").textContent = state.liveReaderCollapsed ? "展开文字" : "收起文字";
+  document.getElementById("btn-lr-toggle").textContent = state.liveReaderCollapsed ? "展开字幕" : "收起字幕";
 }
 
 async function playQueue(tracks, startIndex = 0) {
@@ -473,15 +769,13 @@ async function playCurrentTrack() {
   const track = state.queue[state.queueIndex];
   if (!track) return;
 
+  audioEl.volume = 1;
   document.getElementById("mini-player").classList.remove("hidden");
   document.getElementById("mini-title").textContent = track.title;
   document.getElementById("mini-meta").textContent = "正在加载美音音频...";
   document.getElementById("player-source-badge").textContent = track.badge || "电台";
   document.getElementById("sheet-source").textContent = track.source || track.badge || "电台";
   document.getElementById("sheet-title").textContent = track.title;
-  document.getElementById("sheet-transcript").innerHTML = track.text
-    ? renderInteractiveEnglish(track.text)
-    : '<p class="hint-text">本节目为原声播客/有声书，音频播放中（支持 iPhone 锁屏与蓝牙控制）。</p>';
   updateLiveReaderPanel(track);
   renderQueueList();
 
@@ -493,6 +787,8 @@ async function playCurrentTrack() {
     document.getElementById("mini-meta").textContent = `${track.source || "个人英文电台"} · 点击展开全屏字幕`;
     updateMediaSession(track);
     syncPlayButtons(true);
+    // Load Gutenberg book text or Gemini synced subtitles in background while audio plays!
+    autoLoadSubtitlesIfNeeded(track);
   } catch (err) {
     console.error(err);
     document.getElementById("mini-meta").textContent = "加载失败，请点击播放重试";
@@ -573,6 +869,7 @@ audioEl.addEventListener("timeupdate", () => {
     document.getElementById("seek-slider").value = pct;
     document.getElementById("mini-progress-fill").style.width = `${pct}%`;
   }
+  syncActiveSubtitle(cur, dur);
 });
 audioEl.addEventListener("ended", () => {
   if (state.sleepStopAfterTrack) {
@@ -585,7 +882,99 @@ audioEl.addEventListener("ended", () => {
   playNextInQueue();
 });
 
-// ==================== Sleep Timer ====================
+// ==================== Sleep Timer & Smart Sleep Guard (Gentle Fade-Out) ====================
+
+function fadeOutAndPause(reasonMsg = "🌙 已柔和淡出停播，晚安！") {
+  clearInterval(fadeOutAndPause._id);
+  if (audioEl.paused) {
+    audioEl.volume = 1;
+    return;
+  }
+  const steps = 20;
+  const startVol = audioEl.volume || 1;
+  let step = 0;
+  fadeOutAndPause._id = setInterval(() => {
+    step += 1;
+    audioEl.volume = Math.max(0, startVol * (1 - step / steps));
+    if (step >= steps) {
+      clearInterval(fadeOutAndPause._id);
+      audioEl.pause();
+      audioEl.volume = 1;
+      showToast(reasonMsg, 4000);
+    }
+  }, 400); // 8 seconds gentle fade-out
+}
+
+function recordUserActivity() {
+  state.lastUserActivity = Date.now();
+  if (state.sleepGuardPromptOpen) {
+    confirmStillAwake();
+  }
+}
+
+function toggleSleepGuard(forceVal = null) {
+  state.sleepGuardEnabled = forceVal !== null ? !!forceVal : !state.sleepGuardEnabled;
+  const btn = document.getElementById("btn-sleep-guard");
+  btn.classList.toggle("guard-on", state.sleepGuardEnabled);
+  btn.textContent = state.sleepGuardEnabled ? "😴 入睡检测: 开" : "😴 入睡检测: 关";
+  state.lastUserActivity = Date.now();
+
+  clearInterval(state.sleepGuardCheckId);
+  if (state.sleepGuardEnabled) {
+    showToast("😴 智能入睡检测已开启：静置 20 分钟无操作将轻声确认，睡着无回应自动淡出停播", 4000);
+    state.sleepGuardCheckId = setInterval(() => {
+      if (!state.sleepGuardEnabled || audioEl.paused || state.sleepGuardPromptOpen) return;
+      const idleMs = Date.now() - state.lastUserActivity;
+      if (idleMs >= state.sleepGuardIdleMinutes * 60 * 1000) {
+        triggerSleepGuardPrompt();
+      }
+    }, 10000);
+  } else {
+    dismissSleepGuardPrompt(false);
+    showToast("已关闭智能入睡检测");
+  }
+}
+
+function triggerSleepGuardPrompt() {
+  state.sleepGuardPromptOpen = true;
+  audioEl.volume = 0.22;
+  const modal = document.getElementById("sleep-guard-modal");
+  const countEl = document.getElementById("sg-countdown");
+  modal.classList.remove("hidden");
+  let rem = 15;
+  countEl.textContent = String(rem);
+  clearInterval(state.sleepGuardCountdownId);
+  state.sleepGuardCountdownId = setInterval(() => {
+    rem -= 1;
+    countEl.textContent = String(Math.max(0, rem));
+    if (rem <= 0) {
+      clearInterval(state.sleepGuardCountdownId);
+      modal.classList.add("hidden");
+      state.sleepGuardPromptOpen = false;
+      fadeOutAndPause("🌙 检测到你已入睡，已柔和淡出停止播放，祝好梦！");
+    }
+  }, 1000);
+}
+
+function confirmStillAwake() {
+  clearInterval(state.sleepGuardCountdownId);
+  state.sleepGuardPromptOpen = false;
+  document.getElementById("sleep-guard-modal").classList.add("hidden");
+  audioEl.volume = 1;
+  state.lastUserActivity = Date.now();
+  showToast("✋ 好的，继续为你播放，20 分钟后再检查");
+}
+
+function dismissSleepGuardPrompt(shouldStop) {
+  clearInterval(state.sleepGuardCountdownId);
+  state.sleepGuardPromptOpen = false;
+  document.getElementById("sleep-guard-modal").classList.add("hidden");
+  if (shouldStop) {
+    fadeOutAndPause("🌙 晚安！已为你停止播放");
+  } else {
+    audioEl.volume = 1;
+  }
+}
 
 function setSleepTimer(minutes) {
   clearInterval(state.sleepIntervalId);
@@ -597,16 +986,15 @@ function setSleepTimer(minutes) {
     showToast("🌙 已设置：播完当前这条后自动停止");
   } else if (minutes > 0) {
     state.sleepTimerEnd = Date.now() + minutes * 60 * 1000;
-    showToast(`🌙 睡眠定时已开启：${minutes} 分钟后自动停播`);
+    showToast(`🌙 睡眠定时已开启：${minutes} 分钟后柔和淡出停播`);
     state.sleepIntervalId = setInterval(() => {
       const rem = state.sleepTimerEnd - Date.now();
       if (rem <= 0) {
         clearInterval(state.sleepIntervalId);
         state.sleepTimerEnd = null;
-        audioEl.pause();
         document.getElementById("sleep-timer-select").value = "0";
         updateSleepTimerDisplay();
-        showToast("🌙 定时时间到，已自动停止播放，晚安！");
+        fadeOutAndPause("🌙 定时时间到，已柔和淡出停播，晚安！");
       } else {
         updateSleepTimerDisplay();
       }
@@ -1123,6 +1511,7 @@ function newsToTrack(item) {
     badge: item.is_podcast ? "新闻播客" : "每日新闻",
     text: item.text,
     audioUrl: item.audio_url || null,
+    isOriginalAudio: !!item.is_podcast,
     voice: "en-US-BrianNeural",
   };
 }
@@ -1340,6 +1729,9 @@ async function openAudiobookTracks(book) {
       badge: "有声书",
       text: book.description || "",
       audioUrl: t.audio_url,
+      isOriginalAudio: true,
+      bookTitle: book.title,
+      chapterIndex: t.index,
     }));
 
     bodyEl.innerHTML = tracks
@@ -1392,6 +1784,7 @@ async function loadTalks(source = state.talksSource) {
       badge: "演讲/播客",
       text: it.summary || "",
       audioUrl: it.audio_url,
+      isOriginalAudio: true,
     }));
 
     list.innerHTML = items
@@ -1608,60 +2001,38 @@ async function toggleMicRecording() {
   const label = document.getElementById("mic-btn-label");
 
   if (state.isRecording && state.mediaRecorder) {
-    state.mediaRecorder.stop();
     state.isRecording = false;
-    btn.classList.remove("recording");
-    label.textContent = "处理中...";
-    return;
-  }
-
-  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-    showToast("当前浏览器或非 HTTPS 环境限制了麦克风权限，可先用打字或在 HTTPS 网址下使用语音", 4500);
+    state.mediaRecorder.stop();
+    state.mediaRecorder = null;
     return;
   }
 
   try {
-    audioEl.pause();
-    const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-    const candidates = ["audio/webm;codecs=opus", "audio/webm", "audio/mp4", "audio/aac"];
-    const chosenMime = candidates.find((m) => MediaRecorder.isTypeSupported && MediaRecorder.isTypeSupported(m)) || "";
-
-    state.audioChunks = [];
-    const recorder = chosenMime ? new MediaRecorder(stream, { mimeType: chosenMime }) : new MediaRecorder(stream);
-    state.mediaRecorder = recorder;
-
-    recorder.ondataavailable = (e) => {
-      if (e.data && e.data.size > 0) state.audioChunks.push(e.data);
-    };
-
-    recorder.onstop = () => {
-      stream.getTracks().forEach((t) => t.stop());
-      const blob = new Blob(state.audioChunks, { type: recorder.mimeType || chosenMime || "audio/mp4" });
-      const reader = new FileReader();
-      reader.onloadend = async () => {
-        const base64 = String(reader.result || "").split(",")[1];
-        label.textContent = "点我说话";
-        if (base64) {
-          await sendCoachTurn({ audioBase64: base64, audioMime: blob.type || "audio/mp4" });
-        }
-      };
-      reader.readAsDataURL(blob);
-    };
-
-    recorder.start();
     state.isRecording = true;
-    btn.classList.add("recording");
-    label.textContent = "正在听 · 点我发送";
+    state.mediaRecorder = await startSmartVoiceRecorder({
+      btn,
+      labelEl: label,
+      idleLabel: "点我说话",
+      onAudioReady: async (base64, mime) => {
+        state.isRecording = false;
+        state.mediaRecorder = null;
+        await sendCoachTurn({ audioBase64: base64, audioMime: mime });
+      },
+    });
+    if (!state.mediaRecorder) state.isRecording = false;
   } catch (err) {
-    showToast(`无法开启麦克风：${err.message}`, 3500);
+    state.isRecording = false;
+    state.mediaRecorder = null;
+    btn.classList.remove("recording");
     label.textContent = "点我说话";
+    showToast(`无法开启麦克风：${err.message}`, 3500);
   }
 }
 
 // ==================== One-Tap Bedtime Auto-Radio ====================
 
 async function startBedtimeRadio(minutes = 30) {
-  showToast(`🌙 正在为你编排今晚睡前电台（新闻 + 现代圣经 + ${minutes}分钟定时）...`);
+  showToast(`🌙 正在为你编排今晚睡前电台（新闻 + 现代圣经 + ${minutes}分钟定时 + 入睡检测）...`);
   const queue = [];
 
   try {
@@ -1687,6 +2058,7 @@ async function startBedtimeRadio(minutes = 30) {
     document.getElementById("player-speed").value = "0.85";
     document.getElementById("sleep-timer-select").value = String(minutes);
     setSleepTimer(minutes);
+    toggleSleepGuard(true);
 
     await playQueue(queue, 0);
   } catch (err) {
@@ -1766,7 +2138,11 @@ function bindEvents() {
   document.getElementById("btn-lr-toggle").addEventListener("click", () => {
     state.liveReaderCollapsed = !state.liveReaderCollapsed;
     document.getElementById("lr-body").classList.toggle("hidden", state.liveReaderCollapsed);
-    document.getElementById("btn-lr-toggle").textContent = state.liveReaderCollapsed ? "展开文字" : "收起文字";
+    document.getElementById("btn-lr-toggle").textContent = state.liveReaderCollapsed ? "展开字幕" : "收起字幕";
+  });
+  document.getElementById("btn-lr-transcribe").addEventListener("click", () => {
+    const cur = state.queue[state.queueIndex];
+    if (cur) generateAiSubtitlesForTrack(cur, false);
   });
   document.getElementById("btn-lr-ask").addEventListener("click", () => {
     const cur = state.queue[state.queueIndex];
@@ -1774,8 +2150,14 @@ function bindEvents() {
   });
   document.getElementById("lr-en-only").addEventListener("change", (e) => syncEnOnlyCheckboxes(e.target.checked));
 
-  // Header & Settings
+  // Header, Sleep Guard & Settings
   document.getElementById("btn-bedtime-radio").addEventListener("click", () => startBedtimeRadio(30));
+  document.getElementById("btn-sleep-guard").addEventListener("click", () => toggleSleepGuard());
+  document.getElementById("btn-sg-awake").addEventListener("click", confirmStillAwake);
+  document.getElementById("btn-sg-sleep-now").addEventListener("click", () => dismissSleepGuardPrompt(true));
+  ["pointerdown", "keydown", "touchstart"].forEach((ev) => {
+    document.addEventListener(ev, recordUserActivity, { passive: true });
+  });
   document.getElementById("btn-settings").addEventListener("click", openSettingsModal);
   document.getElementById("btn-open-settings-from-coach").addEventListener("click", openSettingsModal);
   document.getElementById("close-settings").addEventListener("click", () =>

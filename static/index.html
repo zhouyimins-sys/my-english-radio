@@ -24,8 +24,11 @@
       </div>
     </div>
     <div class="header-actions">
-      <button id="btn-bedtime-radio" class="pill-btn accent" title="一键编排今晚新闻+圣经连播并开启30分钟定时">
+      <button id="btn-bedtime-radio" class="pill-btn accent" title="一键编排今晚新闻+圣经连播并开启智能入睡守护">
         🌙 睡前连播
+      </button>
+      <button id="btn-sleep-guard" class="pill-btn" title="开启后20分钟无操作将轻声确认，睡着无回应自动淡出停播">
+        😴 入睡检测: 关
       </button>
       <button id="btn-settings" class="pill-btn" title="设置并测试 Google API Key 与声音">
         <span id="ai-status-dot" class="status-dot"></span> ⚙️ 设置
@@ -57,13 +60,13 @@
       </div>
 
       <div class="director-composer">
-        <button id="btn-director-mic" class="mic-btn" title="点一下开口说话，再点一下发送">
+        <button id="btn-director-mic" class="mic-btn" title="点一下直接说话，说完停顿1.5秒自动发送并开始播放">
           🎙️ <span id="director-mic-label">说话点播</span>
         </button>
         <input
           type="text"
           id="director-input"
-          placeholder="例如：播今天中国新闻 / 读诗篇23篇 / 听基督山伯爵 / 30分钟睡前连播 / 暂停 / veto什么意思"
+          placeholder="点左侧麦克风直接说话（说完自动播），或打字：播中国新闻 / 读圣经 / 听基督山伯爵 / 开启入睡检测"
         />
         <button id="btn-director-send" class="btn-primary">发送</button>
       </div>
@@ -82,7 +85,7 @@
       <div id="director-reply" class="director-reply hidden"></div>
     </section>
 
-    <!-- ==================== LIVE READING SYNCED TEXT PANEL ==================== -->
+    <!-- ==================== LIVE READING SYNCED SUBTITLE PANEL ==================== -->
     <section id="live-reader-panel" class="live-reader card hidden">
       <div class="live-reader-header">
         <div class="live-reader-title-wrap">
@@ -90,19 +93,36 @@
           <strong id="lr-title">当前节目</strong>
         </div>
         <div class="bar-actions">
+          <button id="btn-lr-transcribe" class="btn-accent small hidden" title="用 Google AI 为当前原声生成带时间戳的同步英文字幕">✨ AI 生成同步字幕</button>
           <label class="toggle-label small">
             <input type="checkbox" id="lr-en-only" />
-            <span>查词纯英模式</span>
+            <span>查词纯英</span>
           </label>
-          <button id="btn-lr-ask" class="btn-accent small">🗣️ 问 AI</button>
-          <button id="btn-lr-toggle" class="btn-ghost small">收起文字</button>
+          <button id="btn-lr-ask" class="btn-ghost small">🗣️ 问 AI</button>
+          <button id="btn-lr-toggle" class="btn-ghost small">收起字幕</button>
         </div>
       </div>
+      <div id="lr-status" class="hint-text hidden" style="margin-top:6px;color:#fbbf24"></div>
       <div id="lr-body" class="live-reader-body">
-        <p class="hint-text" style="margin-bottom:8px">💡 朗读时同步显示文字：点击任意英文单词即可听发音、看英汉双解，并自动收入「📒 单词簿」</p>
+        <p class="hint-text" style="margin-bottom:8px">💡 同步高亮正在朗读的句子：点时间戳可回听该句，点任意英文单词立刻发音、双语翻译并收入「📒 单词簿」</p>
         <div id="lr-text" class="verses-body"></div>
       </div>
     </section>
+
+    <!-- ==================== SMART SLEEP GUARD BANNER ==================== -->
+    <div id="sleep-guard-modal" class="modal hidden">
+      <div class="modal-card" style="text-align:center">
+        <div style="font-size:42px;margin-bottom:8px">🌙</div>
+        <h3 style="margin:0 0 8px">检测到你已静置 20 分钟，还醒着吗？</h3>
+        <p class="hint-text" style="font-size:14px;margin-bottom:16px">
+          如果已经睡着不用理会，<strong id="sg-countdown" style="color:#fbbf24">15</strong> 秒后将柔和淡出音量并自动停止播放，祝好梦！
+        </p>
+        <div class="bar-actions" style="justify-content:center">
+          <button id="btn-sg-awake" class="btn-primary">✋ 我还醒着，继续听</button>
+          <button id="btn-sg-sleep-now" class="btn-ghost">😴 现在就停播</button>
+        </div>
+      </div>
+    </div>
 
     <!-- ==================== TAB 1: DAILY NEWS ==================== -->
     <section id="tab-news" class="tab-panel active">
