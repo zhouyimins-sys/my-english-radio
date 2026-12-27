@@ -103,17 +103,30 @@ function speedToEdgeRate(speed) {
   return "+0%";
 }
 
+async function fetchTtsBlob(text, voice) {
+  const resp = await fetch("/api/tts/raw", {
+    method: "POST",
+    headers: apiHeaders({ "Content-Type": "application/json" }),
+    body: JSON.stringify({
+      text,
+      voice: voice || state.settings.voice,
+      rate: speedToEdgeRate(state.settings.speed),
+    }),
+  });
+  if (!resp.ok) {
+    const err = await resp.json().catch(() => ({ detail: `HTTP ${resp.status}` }));
+    throw new Error(err.detail || `TTS 失败 HTTP ${resp.status}`);
+  }
+  return resp.blob();
+}
+
 async function resolveTrackAudioUrl(track) {
   if (track.cachedUrl) return track.cachedUrl;
   if (track.audioUrl) return track.audioUrl;
   if (!track.text) throw new Error("该条目没有可朗读的文本");
-  const voice = track.voice || state.settings.voice;
-  const res = await apiPost("/api/tts", {
-    text: track.text,
-    voice,
-    rate: speedToEdgeRate(state.settings.speed),
-  });
-  track.audioUrl = res.audio_url;
+  const blob = await fetchTtsBlob(track.text, track.voice || state.settings.voice);
+  track._blob = blob;
+  track.audioUrl = URL.createObjectURL(blob);
   return track.audioUrl;
 }
 
@@ -339,18 +352,46 @@ async function cacheTrackOffline(track) {
   }
   showToast("✈️ 正在下载音频到本机离线缓存...");
   try {
-    let url = await resolveTrackAudioUrl(track);
-    // Proxy remote MP3 domains through our same-origin endpoint so Cache API stores it cleanly
-    let cacheTargetUrl = url;
-    if (/^https?:\/\//i.test(url) && !url.startsWith(window.location.origin)) {
-      cacheTargetUrl = `/api/proxy-audio?url=${encodeURIComponent(url)}`;
-    }
-    const resp = await fetch(cacheTargetUrl);
-    if (!resp.ok) throw new Error(`下载失败 HTTP ${resp.status}`);
     const cache = await caches.open(OFFLINE_CACHE_NAME);
-    await cache.put(cacheTargetUrl, resp.clone());
-
     const id = track.id || `off_${Date.now()}`;
+    let cacheTargetUrl = `/offline-audio/${encodeURIComponent(id)}.mp3`;
+    let respToCache = null;
+
+    if (track._blob) {
+      respToCache = new Response(track._blob, {
+        status: 200,
+        headers: { "Content-Type": "audio/mpeg" },
+      });
+    } else if (!track.audioUrl && track.text) {
+      const blob = await fetchTtsBlob(track.text, track.voice || state.settings.voice);
+      track._blob = blob;
+      respToCache = new Response(blob, {
+        status: 200,
+        headers: { "Content-Type": "audio/mpeg" },
+      });
+    } else {
+      const url = track.cachedUrl || track.audioUrl;
+      if (url.startsWith("data:") || url.startsWith("blob:")) {
+        const fetched = await fetch(url);
+        const blob = await fetched.blob();
+        respToCache = new Response(blob, {
+          status: 200,
+          headers: { "Content-Type": "audio/mpeg" },
+        });
+      } else {
+        let fetchUrl = url;
+        if (/^https?:\/\//i.test(url) && !url.startsWith(window.location.origin)) {
+          fetchUrl = `/api/proxy-audio?url=${encodeURIComponent(url)}`;
+        }
+        cacheTargetUrl = fetchUrl;
+        const resp = await fetch(fetchUrl);
+        if (!resp.ok) throw new Error(`下载失败 HTTP ${resp.status}`);
+        respToCache = resp.clone();
+      }
+    }
+
+    await cache.put(cacheTargetUrl, respToCache);
+
     const entry = {
       id,
       title: track.title,
@@ -1270,12 +1311,8 @@ document.getElementById("wp-close").addEventListener("click", () => {
 document.getElementById("wp-speak").addEventListener("click", async () => {
   if (!currentPopupWord) return;
   try {
-    const res = await apiPost("/api/tts", {
-      text: currentPopupWord,
-      voice: "en-US-AvaNeural",
-      rate: "-10%",
-    });
-    const quickAudio = new Audio(res.audio_url);
+    const blob = await fetchTtsBlob(currentPopupWord, "en-US-AvaNeural");
+    const quickAudio = new Audio(URL.createObjectURL(blob));
     quickAudio.play();
   } catch (e) {}
 });

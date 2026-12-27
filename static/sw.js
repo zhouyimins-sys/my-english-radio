@@ -30,7 +30,11 @@ self.addEventListener("fetch", (event) => {
   const url = new URL(event.request.url);
 
   // Serve cached offline audio first (crucial for airplane/airport offline mode!)
-  if (url.pathname.startsWith("/api/tts/file/") || url.pathname.startsWith("/api/proxy-audio")) {
+  if (
+    url.pathname.startsWith("/offline-audio/") ||
+    url.pathname.startsWith("/api/tts/file/") ||
+    url.pathname.startsWith("/api/proxy-audio")
+  ) {
     event.respondWith(
       caches.open(OFFLINE_AUDIO_CACHE).then(async (cache) => {
         const cached = await cache.match(event.request, { ignoreVary: true });

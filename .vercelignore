@@ -1,0 +1,8 @@
+.venv
+.cache
+.git
+__pycache__
+*.pyc
+start.bat
+Dockerfile
+render.yaml

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import hashlib
 import html
 import json
@@ -20,7 +21,7 @@ import feedparser
 import httpx
 from fastapi import FastAPI, Header, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
@@ -40,7 +41,8 @@ from content_catalog import (
 
 BASE_DIR = Path(__file__).resolve().parent
 STATIC_DIR = BASE_DIR / "static"
-CACHE_DIR = Path(os.environ.get("CACHE_DIR", str(BASE_DIR / ".cache")))
+_default_cache = "/tmp/english-radio-cache" if os.environ.get("VERCEL") else str(BASE_DIR / ".cache")
+CACHE_DIR = Path(os.environ.get("CACHE_DIR", _default_cache))
 TTS_CACHE_DIR = CACHE_DIR / "tts"
 TTS_CACHE_DIR.mkdir(parents=True, exist_ok=True)
 
@@ -582,10 +584,25 @@ async def _generate_tts_file(text: str, voice: str, rate: str) -> Path:
     return out_path
 
 
+async def _generate_tts_bytes(text: str, voice: str, rate: str) -> bytes:
+    path = await _generate_tts_file(text, voice, rate)
+    return path.read_bytes()
+
+
 @app.post("/api/tts")
 async def create_tts(req: TTSRequest) -> dict[str, str]:
     path = await _generate_tts_file(req.text, req.voice, req.rate)
     return {"audio_url": f"/api/tts/file/{path.name}", "filename": path.name}
+
+
+@app.post("/api/tts/raw")
+async def create_tts_raw(req: TTSRequest) -> Response:
+    audio_bytes = await _generate_tts_bytes(req.text, req.voice, req.rate)
+    return Response(
+        content=audio_bytes,
+        media_type="audio/mpeg",
+        headers={"Cache-Control": "public, max-age=86400"},
+    )
 
 
 @app.get("/api/tts/file/{filename}")
@@ -868,8 +885,8 @@ async def ai_chat(
     audio_url = None
     if reply_en:
         try:
-            tts_path = await _generate_tts_file(reply_en, req.voice, "-5%")
-            audio_url = f"/api/tts/file/{tts_path.name}"
+            mp3_bytes = await _generate_tts_bytes(reply_en, req.voice, "-5%")
+            audio_url = "data:audio/mpeg;base64," + base64.b64encode(mp3_bytes).decode("ascii")
         except Exception:
             audio_url = None
 
@@ -911,12 +928,12 @@ async def ai_rewrite(
     raw = await _call_gemini(x_gemini_key or "", contents, system_instruction=instruction, json_mode=True)
     parsed = json.loads(raw)
     story_en = parsed.get("story_en", "").strip()
-    tts_path = await _generate_tts_file(story_en, req.voice, "-8%")
+    mp3_bytes = await _generate_tts_bytes(story_en, req.voice, "-8%")
     return {
         "story_en": story_en,
         "summary_zh": parsed.get("summary_zh", ""),
         "key_words": parsed.get("key_words", []),
-        "audio_url": f"/api/tts/file/{tts_path.name}",
+        "audio_url": "data:audio/mpeg;base64," + base64.b64encode(mp3_bytes).decode("ascii"),
     }
 
 
