@@ -1,4 +1,4 @@
-/* My English Radio & Coach — Frontend Controller (iPhone + Desktop Ready) */
+/* My English Radio & Coach — Frontend Controller (v2: AI Director, Live Text, Bilingual Vocab Notebook) */
 
 const OFFLINE_CACHE_NAME = "english-radio-offline-audio-v1";
 
@@ -7,6 +7,8 @@ const state = {
     geminiKey: localStorage.getItem("er_gemini_key") || "",
     voice: localStorage.getItem("er_voice") || "en-US-AndrewNeural",
     speed: parseFloat(localStorage.getItem("er_speed") || "0.95"),
+    autoPronounce: localStorage.getItem("er_auto_pronounce") !== "false",
+    enOnlyMode: localStorage.getItem("er_vocab_en_only") === "true",
   },
   voices: [],
   newsCategory: "all",
@@ -28,11 +30,17 @@ const state = {
   sleepStopAfterTrack: false,
   sleepIntervalId: null,
   offlineItems: JSON.parse(localStorage.getItem("er_offline_items") || "[]"),
+  vocab: JSON.parse(localStorage.getItem("er_vocab_list") || "[]"),
+  vocabFilter: "all",
+  flashcards: [],
+  flashcardIdx: 0,
   mediaRecorder: null,
   audioChunks: [],
   isRecording: false,
-  voiceCmdActive: false,
-  voiceRecognition: null,
+  directorRecorder: null,
+  directorChunks: [],
+  isDirectorRecording: false,
+  liveReaderCollapsed: false,
 };
 
 const audioEl = document.getElementById("global-audio");
@@ -64,7 +72,6 @@ function formatTime(sec) {
 
 function renderInteractiveEnglish(text = "") {
   const safe = escapeHtml(text);
-  // Wrap English words so tapping any word looks up Chinese meaning
   return safe.replace(/\b([A-Za-z][A-Za-z'-]{1,})\b/g, '<span class="tap-word">$1</span>');
 }
 
@@ -98,8 +105,7 @@ async function apiPost(url, body) {
   return resp.json();
 }
 
-function speedToEdgeRate(speed) {
-  // Keep TTS neutral and use <audio>.playbackRate for instant speed switching on iPhone!
+function speedToEdgeRate() {
   return "+0%";
 }
 
@@ -110,7 +116,7 @@ async function fetchTtsBlob(text, voice) {
     body: JSON.stringify({
       text,
       voice: voice || state.settings.voice,
-      rate: speedToEdgeRate(state.settings.speed),
+      rate: speedToEdgeRate(),
     }),
   });
   if (!resp.ok) {
@@ -123,14 +129,288 @@ async function fetchTtsBlob(text, voice) {
 async function resolveTrackAudioUrl(track) {
   if (track.cachedUrl) return track.cachedUrl;
   if (track.audioUrl) return track.audioUrl;
-  if (!track.text) throw new Error("该条目没有可朗读的文本");
-  const blob = await fetchTtsBlob(track.text, track.voice || state.settings.voice);
+  const spoken = track.ttsText || track.text;
+  if (!spoken) throw new Error("该条目没有可朗读的文本");
+  const blob = await fetchTtsBlob(spoken, track.voice || state.settings.voice);
   track._blob = blob;
   track.audioUrl = URL.createObjectURL(blob);
   return track.audioUrl;
 }
 
-// ==================== Global Audio Player & iOS Media Session ====================
+async function speakWordAloud(word) {
+  if (!word) return;
+  try {
+    const blob = await fetchTtsBlob(word, "en-US-AvaNeural");
+    const quickAudio = new Audio(URL.createObjectURL(blob));
+    quickAudio.play().catch(() => {});
+  } catch (e) {}
+}
+
+function updateAiStatusIndicator(verified = null) {
+  const dot = document.getElementById("ai-status-dot");
+  if (!dot) return;
+  const hasKey = !!state.settings.geminiKey;
+  dot.classList.toggle("ok", verified === true || (verified === null && hasKey));
+  updateCoachKeyWarning();
+}
+
+// ==================== API Key Live Verification ====================
+
+async function testGeminiKey(keyOverride = null, showResultEl = false) {
+  const key = (keyOverride !== null ? keyOverride : state.settings.geminiKey).trim();
+  const resEl = document.getElementById("api-key-test-result");
+  if (!key) {
+    if (showResultEl && resEl) resEl.textContent = "❌ 还没有填入 API Key";
+    showToast("请先在「⚙️ 设置」里填入 Google AI Studio API Key", 3200);
+    openSettingsModal();
+    return false;
+  }
+
+  if (showResultEl && resEl) resEl.textContent = "正在连接 Google AI 测试...";
+  showToast("🧪 正在测试你的 Google API Key...");
+  try {
+    const resp = await fetch("/api/ai/test", {
+      method: "POST",
+      headers: { "X-Gemini-Key": key },
+    });
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok) {
+      throw new Error(data.detail || `HTTP ${resp.status}`);
+    }
+    updateAiStatusIndicator(true);
+    if (showResultEl && resEl) resEl.textContent = `✅ 管用！${data.greeting || "连接成功"}`;
+    showToast(`✅ Google API Key 正常管用！${data.greeting || ""}`, 4000);
+    return true;
+  } catch (err) {
+    updateAiStatusIndicator(false);
+    const msg = `❌ 未连通：${err.message}`;
+    if (showResultEl && resEl) resEl.textContent = msg;
+    showToast(msg, 4500);
+    return false;
+  }
+}
+
+// ==================== Homepage AI Radio Director ====================
+
+function renderDirectorReply(userText, replyEn, replyZh) {
+  const box = document.getElementById("director-reply");
+  box.classList.remove("hidden");
+  box.innerHTML = `
+    <div class="hint-text" style="margin-bottom:4px">你：${escapeHtml(userText)}</div>
+    ${replyEn ? `<div class="dr-en">${renderInteractiveEnglish(replyEn)}</div>` : ""}
+    ${replyZh ? `<div class="dr-zh">${escapeHtml(replyZh)}</div>` : ""}
+  `;
+}
+
+async function sendDirectorCommand({ message = "", audioBase64 = null, audioMime = null }) {
+  const sendBtn = document.getElementById("btn-director-send");
+  const cur = state.queue[state.queueIndex];
+  sendBtn.disabled = true;
+  sendBtn.textContent = "理解中...";
+
+  try {
+    const res = await apiPost("/api/ai/command", {
+      message,
+      audio_base64: audioBase64,
+      audio_mime: audioMime,
+      current_title: cur ? cur.title : "",
+      current_text: cur ? (cur.text || "").slice(0, 1200) : "",
+      is_playing: !audioEl.paused,
+      voice: state.settings.voice,
+    });
+
+    renderDirectorReply(res.user_transcript || message || "(语音)", res.reply_en, res.reply_zh);
+    await executeDirectorAction(res);
+  } catch (err) {
+    showToast(err.message, 4000);
+  } finally {
+    sendBtn.disabled = false;
+    sendBtn.textContent = "发送";
+  }
+}
+
+async function executeDirectorAction(res) {
+  const action = res.action;
+  const p = res.params || {};
+
+  if (action === "pause") {
+    audioEl.pause();
+    showToast("⏸ 已暂停播放");
+  } else if (action === "resume") {
+    if (audioEl.src) audioEl.play().catch(() => {});
+    else showToast("当前没有正在播放的节目，请先点播一个频道");
+  } else if (action === "stop") {
+    audioEl.pause();
+    audioEl.currentTime = 0;
+    setSleepTimer(0);
+    document.getElementById("sleep-timer-select").value = "0";
+    showToast("⏹ 已关闭播放");
+  } else if (action === "next") {
+    await playNextInQueue();
+  } else if (action === "prev") {
+    await playPrevInQueue();
+  } else if (action === "set_speed") {
+    const spd = Math.min(1.25, Math.max(0.75, parseFloat(p.speed || 0.95)));
+    state.settings.speed = spd;
+    audioEl.playbackRate = spd;
+    document.getElementById("player-speed").value = String(spd);
+    showToast(`语速已调整为 ${spd}x`);
+  } else if (action === "set_timer") {
+    const mins = parseInt(p.minutes ?? 30, 10);
+    document.getElementById("sleep-timer-select").value = String(mins);
+    setSleepTimer(mins);
+  } else if (action === "start_bedtime") {
+    await startBedtimeRadio(parseInt(p.minutes || 30, 10));
+  } else if (action === "play_news") {
+    const cat = p.category || "all";
+    switchTab("news");
+    document.querySelectorAll("#news-chips .chip").forEach((x) => {
+      x.classList.toggle("active", x.dataset.cat === cat);
+    });
+    await loadNews(cat);
+    if (state.newsItems.length) {
+      await playQueue(state.newsItems.slice(0, 5).map(newsToTrack), 0);
+    }
+  } else if (action === "play_bible") {
+    switchTab("bible");
+    const book = (p.book || state.bibleState.book || "GEN").toUpperCase();
+    const chapter = parseInt(p.chapter || 0, 10) || state.bibleState.chapter || 1;
+    state.bibleState.book = book;
+    state.bibleState.chapter = chapter;
+    localStorage.setItem("er_bible_state", JSON.stringify(state.bibleState));
+    const bookSel = document.getElementById("bible-book");
+    if (bookSel) {
+      bookSel.value = book;
+      populateChapterSelect();
+      document.getElementById("bible-chapter").value = String(chapter);
+    }
+    const data = await loadBibleChapter(state.bibleState.translation, book, chapter);
+    if (data) {
+      if (p.bedtime_story && state.settings.geminiKey) {
+        document.getElementById("btn-bible-bedtime").click();
+      } else {
+        await playBibleCurrent(data);
+      }
+    }
+  } else if (action === "play_book") {
+    const q = p.query || "Count of Monte Cristo";
+    switchTab("books");
+    showToast(`📚 正在为你查找并加载《${q}》...`);
+    try {
+      const searchRes = await apiGet(`/api/audiobooks/search?q=${encodeURIComponent(q)}`);
+      if (searchRes.books && searchRes.books.length) {
+        const best = searchRes.books.find((x) => x.url_rss) || searchRes.books[0];
+        const tracksRes = await apiGet(`/api/audiobooks/tracks?rss_url=${encodeURIComponent(best.url_rss)}`);
+        if (tracksRes.tracks && tracksRes.tracks.length) {
+          const queueTracks = tracksRes.tracks.map((t) => ({
+            id: `lv_${best.id}_${t.index}`,
+            title: `${best.title} — ${t.title}`,
+            source: `LibriVox · ${best.author || ""}`,
+            badge: "有声书",
+            text: best.description || "",
+            audioUrl: t.audio_url,
+          }));
+          await playQueue(queueTracks, 0);
+          showToast(`🎧 开始播放：${best.title}（共 ${tracksRes.tracks.length} 节）`);
+        }
+      } else {
+        showToast(`未在免费库中找到 "${q}"，已打开搜索页供你筛选`);
+      }
+    } catch (err) {
+      showToast(`加载有声书失败：${err.message}`, 3500);
+    }
+  } else if (action === "play_talks") {
+    const src = p.source || "ted";
+    switchTab("books");
+    document.querySelectorAll("#books-subtabs .chip").forEach((x) => {
+      x.classList.toggle("active", x.dataset.sub === "talks");
+    });
+    document.querySelectorAll(".sub-panel").forEach((panel) => {
+      panel.classList.toggle("active", panel.id === "books-sub-talks");
+    });
+    document.querySelectorAll("#talks-source-chips .chip").forEach((x) => {
+      x.classList.toggle("active", x.dataset.source === src);
+    });
+    const tracks = await loadTalks(src);
+    if (tracks && tracks.length) {
+      await playQueue(tracks, 0);
+    }
+  } else if (action === "open_coach") {
+    switchTab("coach");
+    selectScenario(p.scenario_id || "doctor");
+  } else if (action === "open_vocab") {
+    switchTab("vocab");
+    renderVocabList();
+  } else if (action === "define_word" && p.word) {
+    await lookupAndShowWord(p.word, "");
+  } else if (action === "chat_reply" && res.audio_url) {
+    await playSingleTrack({
+      id: `ai_dir_${Date.now()}`,
+      title: `🤖 AI 回复：${(res.user_transcript || "").slice(0, 36)}`,
+      source: "AI 电台助手",
+      badge: "AI 对话",
+      text: `${res.reply_en}\n\n${res.reply_zh || ""}`,
+      audioUrl: res.audio_url,
+    });
+  }
+}
+
+async function toggleDirectorMic() {
+  const btn = document.getElementById("btn-director-mic");
+  const label = document.getElementById("director-mic-label");
+
+  if (state.isDirectorRecording && state.directorRecorder) {
+    state.directorRecorder.stop();
+    state.isDirectorRecording = false;
+    btn.classList.remove("recording");
+    label.textContent = "处理中...";
+    return;
+  }
+
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+    showToast("当前浏览器不支持麦克风权限，请直接打字或在 HTTPS 网页中使用", 4000);
+    return;
+  }
+
+  try {
+    audioEl.pause();
+    const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    const candidates = ["audio/webm;codecs=opus", "audio/webm", "audio/mp4", "audio/aac"];
+    const chosenMime = candidates.find((m) => MediaRecorder.isTypeSupported && MediaRecorder.isTypeSupported(m)) || "";
+
+    state.directorChunks = [];
+    const rec = chosenMime ? new MediaRecorder(stream, { mimeType: chosenMime }) : new MediaRecorder(stream);
+    state.directorRecorder = rec;
+
+    rec.ondataavailable = (e) => {
+      if (e.data && e.data.size > 0) state.directorChunks.push(e.data);
+    };
+
+    rec.onstop = () => {
+      stream.getTracks().forEach((t) => t.stop());
+      const blob = new Blob(state.directorChunks, { type: rec.mimeType || chosenMime || "audio/mp4" });
+      const reader = new FileReader();
+      reader.onloadend = async () => {
+        const base64 = String(reader.result || "").split(",")[1];
+        label.textContent = "说话点播";
+        if (base64) {
+          await sendDirectorCommand({ audioBase64: base64, audioMime: blob.type || "audio/mp4" });
+        }
+      };
+      reader.readAsDataURL(blob);
+    };
+
+    rec.start();
+    state.isDirectorRecording = true;
+    btn.classList.add("recording");
+    label.textContent = "在听 · 点我发送";
+  } catch (err) {
+    showToast(`无法开启麦克风：${err.message}`, 3500);
+    label.textContent = "说话点播";
+  }
+}
+
+// ==================== Global Audio Player & Always-Visible Live Reader ====================
 
 function updateMediaSession(track) {
   if (!("mediaSession" in navigator) || !track) return;
@@ -151,9 +431,24 @@ function updateMediaSession(track) {
     navigator.mediaSession.setActionHandler("seekforward", () => {
       audioEl.currentTime = Math.min(audioEl.duration || 0, audioEl.currentTime + 15);
     });
-  } catch (e) {
-    // Ignore on browsers that partially implement MediaSession
+  } catch (e) {}
+}
+
+function updateLiveReaderPanel(track) {
+  const panel = document.getElementById("live-reader-panel");
+  if (!track) {
+    panel.classList.add("hidden");
+    return;
   }
+  panel.classList.remove("hidden");
+  document.getElementById("lr-badge").textContent = track.badge || "正在朗读";
+  document.getElementById("lr-title").textContent = track.title;
+  const textHtml = track.text
+    ? renderInteractiveEnglish(track.text)
+    : '<p class="hint-text">本节目为原声有声书/播客音频（支持 iPhone 锁屏与蓝牙控制）。如需针对内容提问，点右上角「🗣️ 问 AI」。</p>';
+  document.getElementById("lr-text").innerHTML = textHtml;
+  document.getElementById("lr-body").classList.toggle("hidden", state.liveReaderCollapsed);
+  document.getElementById("btn-lr-toggle").textContent = state.liveReaderCollapsed ? "展开文字" : "收起文字";
 }
 
 async function playQueue(tracks, startIndex = 0) {
@@ -180,6 +475,7 @@ async function playCurrentTrack() {
   document.getElementById("sheet-transcript").innerHTML = track.text
     ? renderInteractiveEnglish(track.text)
     : '<p class="hint-text">本节目为原声播客/有声书，音频播放中（支持 iPhone 锁屏与蓝牙控制）。</p>';
+  updateLiveReaderPanel(track);
   renderQueueList();
 
   try {
@@ -187,8 +483,7 @@ async function playCurrentTrack() {
     audioEl.src = url;
     audioEl.playbackRate = state.settings.speed;
     await audioEl.play();
-    document.getElementById("mini-meta").textContent =
-      `${track.source || "个人英文电台"} · 点击展开同步字幕`;
+    document.getElementById("mini-meta").textContent = `${track.source || "个人英文电台"} · 点击展开全屏字幕`;
     updateMediaSession(track);
     syncPlayButtons(true);
   } catch (err) {
@@ -205,7 +500,6 @@ async function playNextInQueue() {
     await playCurrentTrack();
     return;
   }
-  // If playing Bible and auto-next is enabled, fetch next chapter automatically!
   const current = state.queue[state.queueIndex];
   const autoNext = document.getElementById("bible-auto-next")?.checked;
   if (current && current.type === "bible" && autoNext && current.nextChapter) {
@@ -217,9 +511,7 @@ async function playNextInQueue() {
       state.bibleState.book,
       state.bibleState.chapter
     );
-    if (data) {
-      await playBibleCurrent(data);
-    }
+    if (data) await playBibleCurrent(data);
     return;
   }
   showToast("队列已全部播完");
@@ -262,7 +554,6 @@ function renderQueueList() {
   });
 }
 
-// Audio Element Events
 audioEl.addEventListener("play", () => syncPlayButtons(true));
 audioEl.addEventListener("pause", () => syncPlayButtons(false));
 audioEl.addEventListener("timeupdate", () => {
@@ -338,7 +629,7 @@ function updateSleepTimerDisplay() {
   }
 }
 
-// ==================== Offline Cache (Airport / Flight / Car) ====================
+// ==================== Offline Cache ====================
 
 function saveOfflineRegistry() {
   localStorage.setItem("er_offline_items", JSON.stringify(state.offlineItems));
@@ -358,26 +649,17 @@ async function cacheTrackOffline(track) {
     let respToCache = null;
 
     if (track._blob) {
-      respToCache = new Response(track._blob, {
-        status: 200,
-        headers: { "Content-Type": "audio/mpeg" },
-      });
+      respToCache = new Response(track._blob, { status: 200, headers: { "Content-Type": "audio/mpeg" } });
     } else if (!track.audioUrl && track.text) {
       const blob = await fetchTtsBlob(track.text, track.voice || state.settings.voice);
       track._blob = blob;
-      respToCache = new Response(blob, {
-        status: 200,
-        headers: { "Content-Type": "audio/mpeg" },
-      });
+      respToCache = new Response(blob, { status: 200, headers: { "Content-Type": "audio/mpeg" } });
     } else {
       const url = track.cachedUrl || track.audioUrl;
       if (url.startsWith("data:") || url.startsWith("blob:")) {
         const fetched = await fetch(url);
         const blob = await fetched.blob();
-        respToCache = new Response(blob, {
-          status: 200,
-          headers: { "Content-Type": "audio/mpeg" },
-        });
+        respToCache = new Response(blob, { status: 200, headers: { "Content-Type": "audio/mpeg" } });
       } else {
         let fetchUrl = url;
         if (/^https?:\/\//i.test(url) && !url.startsWith(window.location.origin)) {
@@ -391,7 +673,6 @@ async function cacheTrackOffline(track) {
     }
 
     await cache.put(cacheTargetUrl, respToCache);
-
     const entry = {
       id,
       title: track.title,
@@ -442,10 +723,7 @@ function renderOfflineHub() {
     .join("");
 
   container.querySelectorAll("[data-off-play]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const idx = parseInt(btn.dataset.offPlay, 10);
-      playQueue(state.offlineItems, idx);
-    });
+    btn.addEventListener("click", () => playQueue(state.offlineItems, parseInt(btn.dataset.offPlay, 10)));
   });
 
   container.querySelectorAll("[data-off-del]").forEach((btn) => {
@@ -460,6 +738,271 @@ function renderOfflineHub() {
       showToast("已删除该条离线缓存");
     });
   });
+}
+
+// ==================== Bilingual Dictionary & Auto Vocabulary Notebook ====================
+
+let currentPopupWord = "";
+
+function saveVocabStore() {
+  localStorage.setItem("er_vocab_list", JSON.stringify(state.vocab));
+  renderVocabList();
+}
+
+function addOrUpdateVocabEntry(res, context = "") {
+  const key = (res.word || "").trim().toLowerCase();
+  if (!key) return;
+  const now = new Date().toLocaleString("zh-CN");
+  const existingIdx = state.vocab.findIndex((v) => v.word.toLowerCase() === key);
+  if (existingIdx >= 0) {
+    const old = state.vocab[existingIdx];
+    const updated = {
+      ...old,
+      phonetic: res.phonetic || old.phonetic || "",
+      en_def: res.en_def || old.en_def || "",
+      zh: res.zh || old.zh || "",
+      example: res.example || old.example || "",
+      example_zh: res.example_zh || old.example_zh || "",
+      context: context || old.context || "",
+      lookupCount: (old.lookupCount || 1) + 1,
+      updatedAt: now,
+    };
+    state.vocab.splice(existingIdx, 1);
+    state.vocab.unshift(updated);
+  } else {
+    state.vocab.unshift({
+      word: res.word.trim(),
+      phonetic: res.phonetic || "",
+      en_def: res.en_def || "",
+      zh: res.zh || "",
+      example: res.example || "",
+      example_zh: res.example_zh || "",
+      context: context || "",
+      lookupCount: 1,
+      mastered: false,
+      updatedAt: now,
+    });
+  }
+  saveVocabStore();
+}
+
+async function lookupAndShowWord(word, context = "") {
+  const clean = (word || "").trim();
+  if (!clean || clean.length < 2) return;
+
+  currentPopupWord = clean;
+  const popup = document.getElementById("word-popup");
+  popup.classList.remove("hidden");
+  document.getElementById("wp-word").textContent = clean;
+  document.getElementById("wp-phonetic").textContent = "";
+  document.getElementById("wp-en").textContent = "正在查询英汉双解词典...";
+  document.getElementById("wp-zh").textContent = "";
+  document.getElementById("wp-zh").classList.remove("hidden");
+  document.getElementById("wp-peek-zh").classList.add("hidden");
+  document.getElementById("wp-example").textContent = "";
+  document.getElementById("wp-saved-badge").textContent = "正在收录到单词簿...";
+
+  if (state.settings.autoPronounce) {
+    speakWordAloud(clean);
+  }
+
+  try {
+    const res = await apiGet(
+      `/api/define?word=${encodeURIComponent(clean)}&context=${encodeURIComponent(context)}`
+    );
+    document.getElementById("wp-phonetic").textContent = res.phonetic || "";
+    document.getElementById("wp-en").textContent = res.en_def ? `🇬🇧 ${res.en_def}` : "";
+    document.getElementById("wp-zh").textContent = `🇨🇳 ${res.zh || "暂无中文释义"}`;
+
+    if (state.settings.enOnlyMode) {
+      document.getElementById("wp-zh").classList.add("hidden");
+      document.getElementById("wp-peek-zh").classList.remove("hidden");
+    }
+
+    const exParts = [];
+    if (res.example) exParts.push(`例句: ${res.example}`);
+    if (res.example_zh && !state.settings.enOnlyMode) exParts.push(res.example_zh);
+    document.getElementById("wp-example").textContent = exParts.join(" — ");
+
+    addOrUpdateVocabEntry(res, context);
+    const saved = state.vocab.find((v) => v.word.toLowerCase() === res.word.toLowerCase());
+    document.getElementById("wp-saved-badge").textContent =
+      `✅ 已自动存入「📒 单词簿」（累计查询 ${saved?.lookupCount || 1} 次）`;
+  } catch (err) {
+    document.getElementById("wp-en").textContent = "查询失败，请稍后重试";
+    document.getElementById("wp-saved-badge").textContent = "";
+  }
+}
+
+function renderVocabList() {
+  const badge = document.getElementById("vocab-badge");
+  const learningCount = state.vocab.filter((v) => !v.mastered).length;
+  badge.textContent = state.vocab.length;
+  badge.classList.toggle("hidden", state.vocab.length === 0);
+
+  const list = document.getElementById("vocab-list");
+  const filtered = state.vocab.filter((v) => {
+    if (state.vocabFilter === "learning") return !v.mastered;
+    if (state.vocabFilter === "mastered") return !!v.mastered;
+    return true;
+  });
+
+  if (!filtered.length) {
+    list.innerHTML = `<div class="empty-box">${
+      state.vocab.length === 0
+        ? "单词簿还是空的！在新闻、圣经或字幕里点击任意英文单词，就会自动收藏到这里（带英汉双解+发音）。"
+        : `当前筛选下没有单词（待复习 ${learningCount} 词，总计 ${state.vocab.length} 词）。`
+    }</div>`;
+    return;
+  }
+
+  const enOnly = state.settings.enOnlyMode;
+  list.innerHTML = filtered
+    .map((v) => {
+      const realIdx = state.vocab.indexOf(v);
+      return `
+      <article class="item-card">
+        <div>
+          <div class="vocab-word-head">
+            <h3>${escapeHtml(v.word)} <span class="hint-text" style="font-weight:400">${escapeHtml(v.phonetic || "")}</span></h3>
+            <span class="tag ${v.mastered ? "" : "amber"}">${v.mastered ? "✅ 已掌握" : `🔁 查过 ${v.lookupCount || 1} 次`}</span>
+          </div>
+          <div class="vocab-en-def">🇬🇧 ${escapeHtml(v.en_def || "No English definition yet")}</div>
+          <div class="vocab-zh-def ${enOnly ? "hidden" : ""}" id="vzh-${realIdx}">🇨🇳 ${escapeHtml(v.zh || "")}</div>
+          ${
+            enOnly
+              ? `<button class="btn-ghost small" data-v-peek="${realIdx}">👀 偷看中文</button>`
+              : ""
+          }
+          ${v.example ? `<div class="vocab-example">💬 ${escapeHtml(v.example)}</div>` : ""}
+        </div>
+        <div class="item-actions">
+          <button class="btn-primary small" data-v-speak="${realIdx}">🔊 发音</button>
+          <button class="btn-ghost small" data-v-toggle="${realIdx}">${v.mastered ? "标为待复习" : "✅ 标为已掌握"}</button>
+          <button class="btn-ghost small" data-v-del="${realIdx}">删除</button>
+        </div>
+      </article>`;
+    })
+    .join("");
+
+  list.querySelectorAll("[data-v-peek]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const el = document.getElementById(`vzh-${btn.dataset.vPeek}`);
+      if (el) el.classList.remove("hidden");
+      btn.classList.add("hidden");
+    });
+  });
+
+  list.querySelectorAll("[data-v-speak]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const v = state.vocab[parseInt(btn.dataset.vSpeak, 10)];
+      if (!v) return;
+      const script = v.example ? `${v.word}. ${v.en_def || ""}. For example: ${v.example}` : `${v.word}. ${v.en_def || ""}`;
+      playSingleTrack({
+        id: `vocab_${v.word.toLowerCase()}`,
+        title: `📒 单词复习：${v.word}`,
+        source: "我的单词簿",
+        badge: "单词簿",
+        text: `${v.word} ${v.phonetic || ""}\n\nEnglish: ${v.en_def || ""}\n中文: ${v.zh || ""}${v.example ? `\n\nExample: ${v.example}` : ""}`,
+        ttsText: script,
+        voice: "en-US-AvaNeural",
+      });
+    });
+  });
+
+  list.querySelectorAll("[data-v-toggle]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const idx = parseInt(btn.dataset.vToggle, 10);
+      state.vocab[idx].mastered = !state.vocab[idx].mastered;
+      saveVocabStore();
+    });
+  });
+
+  list.querySelectorAll("[data-v-del]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.vocab.splice(parseInt(btn.dataset.vDel, 10), 1);
+      saveVocabStore();
+      showToast("已从单词簿移除");
+    });
+  });
+}
+
+function startVocabAudioReview() {
+  const pool = state.vocab.filter((v) => !v.mastered);
+  const targets = pool.length ? pool : state.vocab;
+  if (!targets.length) {
+    showToast("单词簿里还没有单词，先在新闻或圣经里点几个生词吧！");
+    return;
+  }
+  const tracks = targets.slice(0, 20).map((v) => ({
+    id: `vrev_${v.word.toLowerCase()}`,
+    title: `📒 复习单词：${v.word}`,
+    source: "单词簿磨耳朵复习",
+    badge: "单词复习",
+    text: `${v.word}. ${v.word}. ${v.en_def || ""}${v.example ? `. Example: ${v.example}` : ""}`,
+    voice: "en-US-AvaNeural",
+  }));
+  showToast(`🎧 开始磨耳朵连播复习 ${tracks.length} 个单词`);
+  playQueue(tracks, 0);
+}
+
+function startFlashcards() {
+  const pool = state.vocab.filter((v) => !v.mastered);
+  state.flashcards = pool.length ? [...pool] : [...state.vocab];
+  if (!state.flashcards.length) {
+    showToast("单词簿还是空的，先去查几个词吧！");
+    return;
+  }
+  state.flashcardIdx = 0;
+  document.getElementById("flashcard-box").classList.remove("hidden");
+  renderCurrentFlashcard();
+}
+
+function renderCurrentFlashcard() {
+  const card = state.flashcards[state.flashcardIdx];
+  if (!card) {
+    document.getElementById("flashcard-box").classList.add("hidden");
+    showToast("🎉 本轮闪卡抽查全部完成！");
+    return;
+  }
+  document.getElementById("fc-progress").textContent = `第 ${state.flashcardIdx + 1} / ${state.flashcards.length} 词`;
+  document.getElementById("fc-word").textContent = card.word;
+  document.getElementById("fc-phonetic").textContent = card.phonetic || "";
+  document.getElementById("fc-en-def").textContent = `🇬🇧 ${card.en_def || "No English definition"}`;
+  document.getElementById("fc-zh-def").textContent = `🇨🇳 ${card.zh || ""}`;
+  document.getElementById("fc-example").textContent = card.example ? `💬 ${card.example}` : "";
+  document.getElementById("fc-answer").classList.add("hidden");
+
+  const enOnly = state.settings.enOnlyMode;
+  document.getElementById("fc-zh-def").classList.toggle("hidden", enOnly);
+  document.getElementById("btn-fc-peek-zh").classList.toggle("hidden", !enOnly);
+  speakWordAloud(card.word);
+}
+
+function exportVocabCsv() {
+  if (!state.vocab.length) {
+    showToast("单词簿里还没有单词可导出");
+    return;
+  }
+  const rows = [["Word", "Phonetic", "English Definition", "Chinese Meaning", "Example", "Lookup Count", "Mastered"]];
+  state.vocab.forEach((v) => {
+    rows.push([
+      v.word,
+      v.phonetic || "",
+      v.en_def || "",
+      v.zh || "",
+      v.example || "",
+      String(v.lookupCount || 1),
+      v.mastered ? "Yes" : "No",
+    ]);
+  });
+  const csv = "\uFEFF" + rows.map((r) => r.map((c) => `"${String(c).replace(/"/g, '""')}"`).join(",")).join("\n");
+  const blob = new Blob([csv], { type: "text/csv;charset=utf-8;" });
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = `my-english-vocab-${new Date().toISOString().slice(0, 10)}.csv`;
+  a.click();
+  showToast("✅ 已导出单词簿 CSV 文件");
 }
 
 // ==================== Tab 1: Daily News ====================
@@ -499,11 +1042,7 @@ async function loadNews(category = state.newsCategory) {
           </div>
           <div class="item-actions">
             <button class="btn-primary small" data-news-play="${idx}">▶ ${item.is_podcast ? "播原声" : "美音朗读"}</button>
-            ${
-              !item.is_podcast
-                ? `<button class="btn-accent small" data-news-ai="${idx}">✨ AI 简明美语</button>`
-                : ""
-            }
+            ${!item.is_podcast ? `<button class="btn-accent small" data-news-ai="${idx}">✨ AI 简明美语</button>` : ""}
             <button class="btn-ghost small" data-news-ask="${idx}">🗣️ 聊这条</button>
             <button class="btn-ghost small" data-news-cache="${idx}">✈️</button>
           </div>
@@ -514,8 +1053,7 @@ async function loadNews(category = state.newsCategory) {
     list.querySelectorAll("[data-news-play]").forEach((btn) => {
       btn.addEventListener("click", () => {
         const idx = parseInt(btn.dataset.newsPlay, 10);
-        const tracks = state.newsItems.slice(idx, idx + 8).map(newsToTrack);
-        playQueue(tracks, 0);
+        playQueue(state.newsItems.slice(idx, idx + 8).map(newsToTrack), 0);
       });
     });
 
@@ -544,7 +1082,6 @@ async function loadNews(category = state.newsCategory) {
             text: `${res.story_en}\n\n【中文要点】\n${res.summary_zh}`,
             audioUrl: res.audio_url,
           });
-          openPlayerSheet();
         } catch (err) {
           showToast(err.message, 3500);
         } finally {
@@ -563,8 +1100,7 @@ async function loadNews(category = state.newsCategory) {
 
     list.querySelectorAll("[data-news-cache]").forEach((btn) => {
       btn.addEventListener("click", () => {
-        const item = state.newsItems[parseInt(btn.dataset.newsCache, 10)];
-        cacheTrackOffline(newsToTrack(item));
+        cacheTrackOffline(newsToTrack(state.newsItems[parseInt(btn.dataset.newsCache, 10)]));
       });
     });
   } catch (err) {
@@ -600,10 +1136,7 @@ async function initBible() {
 
     const bookSel = document.getElementById("bible-book");
     bookSel.innerHTML = data.books
-      .map(
-        (b) =>
-          `<option value="${b.id}">${b.testament === "OT" ? "旧约" : "新约"} · ${b.zh} (${b.en})</option>`
-      )
+      .map((b) => `<option value="${b.id}">${b.testament === "OT" ? "旧约" : "新约"} · ${b.zh} (${b.en})</option>`)
       .join("");
     bookSel.value = state.bibleState.book || "GEN";
 
@@ -612,10 +1145,7 @@ async function initBible() {
 
     const curatedEl = document.getElementById("bible-curated");
     curatedEl.innerHTML = data.curated
-      .map(
-        (c, i) =>
-          `<button class="chip" data-bcur="${i}">🌙 ${escapeHtml(c.title)}</button>`
-      )
+      .map((c, i) => `<button class="chip" data-bcur="${i}">🌙 ${escapeHtml(c.title)}</button>`)
       .join("");
     curatedEl.querySelectorAll("[data-bcur]").forEach((btn) => {
       btn.addEventListener("click", () => {
@@ -630,11 +1160,7 @@ async function initBible() {
       });
     });
 
-    await loadBibleChapter(
-      state.bibleState.translation,
-      state.bibleState.book,
-      state.bibleState.chapter
-    );
+    await loadBibleChapter(state.bibleState.translation, state.bibleState.book, state.bibleState.chapter);
   } catch (err) {
     document.getElementById("bible-verses").textContent = `加载圣经目录失败：${err.message}`;
   }
@@ -646,9 +1172,7 @@ function populateChapterSelect() {
   if (!book) return;
   const chSel = document.getElementById("bible-chapter");
   let opts = "";
-  for (let i = 1; i <= book.chapters; i++) {
-    opts += `<option value="${i}">第 ${i} 章</option>`;
-  }
+  for (let i = 1; i <= book.chapters; i++) opts += `<option value="${i}">第 ${i} 章</option>`;
   chSel.innerHTML = opts;
 }
 
@@ -731,7 +1255,6 @@ async function initCuratedBooks() {
         try {
           const res = await apiGet(`/api/audiobooks/search?q=${encodeURIComponent(b.query)}`);
           if (res.books && res.books.length) {
-            // Pick best match that has RSS URL
             const best = res.books.find((x) => x.url_rss) || res.books[0];
             await openAudiobookTracks(best);
           } else {
@@ -808,7 +1331,7 @@ async function openAudiobookTracks(book) {
       title: `${book.title} — ${t.title}`,
       source: `LibriVox · ${book.author || ""}`,
       badge: "有声书",
-      text: "",
+      text: book.description || "",
       audioUrl: t.audio_url,
     }));
 
@@ -830,17 +1353,13 @@ async function openAudiobookTracks(book) {
 
     bodyEl.querySelectorAll("[data-tr-play]").forEach((btn) => {
       btn.addEventListener("click", () => {
-        const idx = parseInt(btn.dataset.trPlay, 10);
-        playQueue(queueTracks, idx);
+        playQueue(queueTracks, parseInt(btn.dataset.trPlay, 10));
         modal.classList.add("hidden");
       });
     });
 
     bodyEl.querySelectorAll("[data-tr-cache]").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        const idx = parseInt(btn.dataset.trCache, 10);
-        cacheTrackOffline(queueTracks[idx]);
-      });
+      btn.addEventListener("click", () => cacheTrackOffline(queueTracks[parseInt(btn.dataset.trCache, 10)]));
     });
   } catch (err) {
     bodyEl.innerHTML = `<div class="empty-box">章节加载失败：${escapeHtml(err.message)}</div>`;
@@ -856,7 +1375,7 @@ async function loadTalks(source = state.talksSource) {
     const items = data.items || [];
     if (!items.length) {
       list.innerHTML = '<div class="empty-box">该频道暂时未能拉取到音频，请切换其他频道。</div>';
-      return;
+      return [];
     }
 
     const tracks = items.map((it) => ({
@@ -889,18 +1408,16 @@ async function loadTalks(source = state.talksSource) {
       .join("");
 
     list.querySelectorAll("[data-talk-play]").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        playQueue(tracks, parseInt(btn.dataset.talkPlay, 10));
-      });
+      btn.addEventListener("click", () => playQueue(tracks, parseInt(btn.dataset.talkPlay, 10)));
     });
 
     list.querySelectorAll("[data-talk-cache]").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        cacheTrackOffline(tracks[parseInt(btn.dataset.talkCache, 10)]);
-      });
+      btn.addEventListener("click", () => cacheTrackOffline(tracks[parseInt(btn.dataset.talkCache, 10)]));
     });
+    return tracks;
   } catch (err) {
     list.innerHTML = `<div class="empty-box">加载失败：${escapeHtml(err.message)}</div>`;
+    return [];
   }
 }
 
@@ -967,12 +1484,7 @@ function selectScenario(id, preserveContext = false) {
   phrasesEl.querySelectorAll("[data-ph-speak]").forEach((btn) => {
     btn.addEventListener("click", () => {
       const p = sc.phrases[parseInt(btn.dataset.phSpeak, 10)];
-      playSingleTrack({
-        title: p.en,
-        source: sc.zh,
-        badge: "高频句",
-        text: p.en,
-      });
+      playSingleTrack({ title: p.en, source: sc.zh, badge: "高频句", text: p.en });
     });
   });
 
@@ -986,11 +1498,7 @@ function selectScenario(id, preserveContext = false) {
 
   const msgs = document.getElementById("chat-messages");
   msgs.innerHTML = "";
-  appendChatMessage("ai", {
-    reply_en: sc.starter_en,
-    reply_zh: sc.starter_zh,
-    coaching: "",
-  });
+  appendChatMessage("ai", { reply_en: sc.starter_en, reply_zh: sc.starter_zh, coaching: "" });
 }
 
 function renderContextPill() {
@@ -1101,14 +1609,13 @@ async function toggleMicRecording() {
   }
 
   if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-    showToast("当前浏览器或非 HTTPS 环境限制了麦克风权限，可先用打字或在 localhost/HTTPS 下使用语音", 4500);
+    showToast("当前浏览器或非 HTTPS 环境限制了麦克风权限，可先用打字或在 HTTPS 网址下使用语音", 4500);
     return;
   }
 
   try {
     audioEl.pause();
     const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-    // Pick iPhone Safari or Chrome/Edge supported MIME type cleanly
     const candidates = ["audio/webm;codecs=opus", "audio/webm", "audio/mp4", "audio/aac"];
     const chosenMime = candidates.find((m) => MediaRecorder.isTypeSupported && MediaRecorder.isTypeSupported(m)) || "";
 
@@ -1120,7 +1627,7 @@ async function toggleMicRecording() {
       if (e.data && e.data.size > 0) state.audioChunks.push(e.data);
     };
 
-    recorder.onstop = async () => {
+    recorder.onstop = () => {
       stream.getTracks().forEach((t) => t.stop());
       const blob = new Blob(state.audioChunks, { type: recorder.mimeType || chosenMime || "audio/mp4" });
       const reader = new FileReader();
@@ -1128,10 +1635,7 @@ async function toggleMicRecording() {
         const base64 = String(reader.result || "").split(",")[1];
         label.textContent = "点我说话";
         if (base64) {
-          await sendCoachTurn({
-            audioBase64: base64,
-            audioMime: blob.type || "audio/mp4",
-          });
+          await sendCoachTurn({ audioBase64: base64, audioMime: blob.type || "audio/mp4" });
         }
       };
       reader.readAsDataURL(blob);
@@ -1147,91 +1651,10 @@ async function toggleMicRecording() {
   }
 }
 
-// ==================== Hands-Free Voice Command Switcher ====================
-
-function toggleVoiceCommands() {
-  const btn = document.getElementById("btn-voice-cmd");
-  const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
-  if (!SR) {
-    showToast("当前浏览器不支持免提语音指令（可在 Safari/Chrome 试试，或在口语页点麦克风说话）", 3800);
-    return;
-  }
-
-  if (state.voiceCmdActive && state.voiceRecognition) {
-    state.voiceCmdActive = false;
-    state.voiceRecognition.stop();
-    btn.classList.remove("listening");
-    btn.textContent = "🎙️ 语音切台";
-    showToast("已关闭免提语音切台");
-    return;
-  }
-
-  const rec = new SR();
-  rec.lang = "zh-CN";
-  rec.continuous = true;
-  rec.interimResults = false;
-
-  rec.onresult = (event) => {
-    const last = event.results[event.results.length - 1];
-    if (!last || !last.isFinal) return;
-    const cmd = last[0].transcript.trim().toLowerCase();
-    showToast(`🎙️ 听到指令：${cmd}`, 2000);
-
-    if (/下一|next|换一/.test(cmd)) {
-      playNextInQueue();
-    } else if (/上一|prev/.test(cmd)) {
-      playPrevInQueue();
-    } else if (/暂停|停|pause|stop/.test(cmd)) {
-      audioEl.pause();
-    } else if (/播放|继续|play/.test(cmd)) {
-      audioEl.play();
-    } else if (/慢|slower/.test(cmd)) {
-      state.settings.speed = Math.max(0.75, +(state.settings.speed - 0.1).toFixed(2));
-      audioEl.playbackRate = state.settings.speed;
-      showToast(`语速已调慢至 ${state.settings.speed}x`);
-    } else if (/快|faster/.test(cmd)) {
-      state.settings.speed = Math.min(1.25, +(state.settings.speed + 0.1).toFixed(2));
-      audioEl.playbackRate = state.settings.speed;
-      showToast(`语速已调快至 ${state.settings.speed}x`);
-    } else if (/圣经|bible/.test(cmd)) {
-      switchTab("bible");
-      playBibleCurrent();
-    } else if (/新闻|news/.test(cmd)) {
-      switchTab("news");
-      if (state.newsItems.length) playQueue(state.newsItems.slice(0, 5).map(newsToTrack), 0);
-    }
-  };
-
-  rec.onerror = () => {
-    state.voiceCmdActive = false;
-    btn.classList.remove("listening");
-    btn.textContent = "🎙️ 语音切台";
-  };
-
-  rec.onend = () => {
-    if (state.voiceCmdActive) {
-      try {
-        rec.start();
-      } catch (e) {}
-    }
-  };
-
-  try {
-    rec.start();
-    state.voiceRecognition = rec;
-    state.voiceCmdActive = true;
-    btn.classList.add("listening");
-    btn.textContent = "🎙️ 监听中...";
-    showToast("免提切台已开启：可说「下一条 / 暂停 / 播圣经 / 播新闻 / 慢一点」", 3500);
-  } catch (err) {
-    showToast(`语音切台启动失败：${err.message}`);
-  }
-}
-
 // ==================== One-Tap Bedtime Auto-Radio ====================
 
-async function startBedtimeRadio() {
-  showToast("🌙 正在为你编排今晚睡前电台（新闻 + 现代英语圣经 + 30分钟定时）...");
+async function startBedtimeRadio(minutes = 30) {
+  showToast(`🌙 正在为你编排今晚睡前电台（新闻 + 现代圣经 + ${minutes}分钟定时）...`);
   const queue = [];
 
   try {
@@ -1242,11 +1665,7 @@ async function startBedtimeRadio() {
     state.newsItems.slice(0, 3).forEach((n) => queue.push(newsToTrack(n)));
 
     if (!state.currentBibleData) {
-      await loadBibleChapter(
-        state.bibleState.translation,
-        state.bibleState.book,
-        state.bibleState.chapter
-      );
+      await loadBibleChapter(state.bibleState.translation, state.bibleState.book, state.bibleState.chapter);
     }
     if (state.currentBibleData) {
       queue.push(bibleDataToTrack(state.currentBibleData));
@@ -1257,75 +1676,32 @@ async function startBedtimeRadio() {
       return;
     }
 
-    // Gentle bedtime speed & 30-minute timer
     state.settings.speed = 0.85;
     document.getElementById("player-speed").value = "0.85";
-    document.getElementById("sleep-timer-select").value = "30";
-    setSleepTimer(30);
+    document.getElementById("sleep-timer-select").value = String(minutes);
+    setSleepTimer(minutes);
 
     await playQueue(queue, 0);
-    openPlayerSheet();
   } catch (err) {
     showToast(`编排睡前连播失败：${err.message}`, 3500);
   }
 }
 
-// ==================== Tap-to-Define Word Popup ====================
+// ==================== Global Click-to-Define Listener ====================
 
-let currentPopupWord = "";
-
-document.addEventListener("click", async (e) => {
+document.addEventListener("click", (e) => {
   const wordEl = e.target.closest(".tap-word");
   if (!wordEl) return;
-
   const word = wordEl.textContent.trim();
-  if (!word || word.length < 2) return;
-
-  currentPopupWord = word;
-  const popup = document.getElementById("word-popup");
-  popup.classList.remove("hidden");
-  document.getElementById("wp-word").textContent = word;
-  document.getElementById("wp-phonetic").textContent = "";
-  document.getElementById("wp-zh").textContent = "正在查询中文释义...";
-  document.getElementById("wp-en").textContent = "";
-  document.getElementById("wp-example").textContent = "";
-
-  const context = (wordEl.parentElement?.textContent || "").slice(0, 200);
-  try {
-    const res = await apiGet(
-      `/api/define?word=${encodeURIComponent(word)}&context=${encodeURIComponent(context)}`
-    );
-    document.getElementById("wp-phonetic").textContent = res.phonetic || "";
-    document.getElementById("wp-zh").textContent = res.zh || "暂无中文释义";
-    document.getElementById("wp-en").textContent = res.en_def || "";
-    document.getElementById("wp-example").textContent = res.example ? `例句: ${res.example}` : "";
-  } catch (err) {
-    document.getElementById("wp-zh").textContent = "查询失败，请稍后重试";
-  }
-});
-
-document.getElementById("wp-close").addEventListener("click", () => {
-  document.getElementById("word-popup").classList.add("hidden");
-});
-
-document.getElementById("wp-speak").addEventListener("click", async () => {
-  if (!currentPopupWord) return;
-  try {
-    const blob = await fetchTtsBlob(currentPopupWord, "en-US-AvaNeural");
-    const quickAudio = new Audio(URL.createObjectURL(blob));
-    quickAudio.play();
-  } catch (e) {}
+  const context = (wordEl.parentElement?.textContent || "").slice(0, 220);
+  lookupAndShowWord(word, context);
 });
 
 // ==================== Navigation, Modals & Event Bindings ====================
 
 function switchTab(tabName) {
-  document.querySelectorAll(".nav-tab").forEach((t) => {
-    t.classList.toggle("active", t.dataset.tab === tabName);
-  });
-  document.querySelectorAll(".tab-panel").forEach((p) => {
-    p.classList.toggle("active", p.id === `tab-${tabName}`);
-  });
+  document.querySelectorAll(".nav-tab").forEach((t) => t.classList.toggle("active", t.dataset.tab === tabName));
+  document.querySelectorAll(".tab-panel").forEach((p) => p.classList.toggle("active", p.id === `tab-${tabName}`));
 }
 
 function openPlayerSheet() {
@@ -1340,7 +1716,17 @@ function openSettingsModal() {
   document.getElementById("setting-gemini-key").value = state.settings.geminiKey;
   document.getElementById("setting-voice").value = state.settings.voice;
   document.getElementById("setting-speed").value = String(state.settings.speed);
+  document.getElementById("setting-auto-pronounce").checked = state.settings.autoPronounce;
+  document.getElementById("api-key-test-result").textContent = "";
   document.getElementById("settings-modal").classList.remove("hidden");
+}
+
+function syncEnOnlyCheckboxes(val) {
+  state.settings.enOnlyMode = val;
+  localStorage.setItem("er_vocab_en_only", String(val));
+  document.getElementById("vocab-en-only").checked = val;
+  document.getElementById("lr-en-only").checked = val;
+  renderVocabList();
 }
 
 function bindEvents() {
@@ -1349,26 +1735,127 @@ function bindEvents() {
     btn.addEventListener("click", () => switchTab(btn.dataset.tab));
   });
 
-  // Top actions
-  document.getElementById("btn-bedtime-radio").addEventListener("click", startBedtimeRadio);
-  document.getElementById("btn-voice-cmd").addEventListener("click", toggleVoiceCommands);
+  // Homepage AI Director
+  document.getElementById("btn-director-send").addEventListener("click", () => {
+    const input = document.getElementById("director-input");
+    const msg = input.value.trim();
+    if (!msg) return;
+    input.value = "";
+    sendDirectorCommand({ message: msg });
+  });
+  document.getElementById("director-input").addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      document.getElementById("btn-director-send").click();
+    }
+  });
+  document.getElementById("btn-director-mic").addEventListener("click", toggleDirectorMic);
+  document.querySelectorAll(".director-quick-chips .chip").forEach((chip) => {
+    chip.addEventListener("click", () => sendDirectorCommand({ message: chip.dataset.cmd }));
+  });
+  document.getElementById("btn-test-ai-quick").addEventListener("click", () => testGeminiKey(null, false));
+
+  // Live Reader controls
+  document.getElementById("btn-lr-toggle").addEventListener("click", () => {
+    state.liveReaderCollapsed = !state.liveReaderCollapsed;
+    document.getElementById("lr-body").classList.toggle("hidden", state.liveReaderCollapsed);
+    document.getElementById("btn-lr-toggle").textContent = state.liveReaderCollapsed ? "展开文字" : "收起文字";
+  });
+  document.getElementById("btn-lr-ask").addEventListener("click", () => {
+    const cur = state.queue[state.queueIndex];
+    if (cur) jumpToCoachWithContext(cur.title, cur.text || cur.title, "news_chat");
+  });
+  document.getElementById("lr-en-only").addEventListener("change", (e) => syncEnOnlyCheckboxes(e.target.checked));
+
+  // Header & Settings
+  document.getElementById("btn-bedtime-radio").addEventListener("click", () => startBedtimeRadio(30));
   document.getElementById("btn-settings").addEventListener("click", openSettingsModal);
   document.getElementById("btn-open-settings-from-coach").addEventListener("click", openSettingsModal);
   document.getElementById("close-settings").addEventListener("click", () =>
     document.getElementById("settings-modal").classList.add("hidden")
   );
+  document.getElementById("btn-test-api-key").addEventListener("click", () => {
+    const keyVal = document.getElementById("setting-gemini-key").value.trim();
+    testGeminiKey(keyVal, true);
+  });
   document.getElementById("btn-save-settings").addEventListener("click", () => {
     state.settings.geminiKey = document.getElementById("setting-gemini-key").value.trim();
     state.settings.voice = document.getElementById("setting-voice").value;
     state.settings.speed = parseFloat(document.getElementById("setting-speed").value);
+    state.settings.autoPronounce = document.getElementById("setting-auto-pronounce").checked;
     localStorage.setItem("er_gemini_key", state.settings.geminiKey);
     localStorage.setItem("er_voice", state.settings.voice);
     localStorage.setItem("er_speed", String(state.settings.speed));
+    localStorage.setItem("er_auto_pronounce", String(state.settings.autoPronounce));
     audioEl.playbackRate = state.settings.speed;
     document.getElementById("player-speed").value = String(state.settings.speed);
-    updateCoachKeyWarning();
+    updateAiStatusIndicator();
     document.getElementById("settings-modal").classList.add("hidden");
     showToast("✅ 设置已保存");
+  });
+
+  // Word popup controls
+  document.getElementById("wp-close").addEventListener("click", () =>
+    document.getElementById("word-popup").classList.add("hidden")
+  );
+  document.getElementById("wp-speak").addEventListener("click", () => speakWordAloud(currentPopupWord));
+  document.getElementById("wp-peek-zh").addEventListener("click", () => {
+    document.getElementById("wp-zh").classList.remove("hidden");
+    document.getElementById("wp-peek-zh").classList.add("hidden");
+  });
+
+  // Vocab Notebook controls
+  document.getElementById("vocab-en-only").addEventListener("change", (e) => syncEnOnlyCheckboxes(e.target.checked));
+  document.querySelectorAll("#vocab-filter-chips .chip").forEach((c) => {
+    c.addEventListener("click", () => {
+      document.querySelectorAll("#vocab-filter-chips .chip").forEach((x) => x.classList.remove("active"));
+      c.classList.add("active");
+      state.vocabFilter = c.dataset.vf;
+      renderVocabList();
+    });
+  });
+  document.getElementById("vocab-lookup-form").addEventListener("submit", (e) => {
+    e.preventDefault();
+    const inp = document.getElementById("vocab-lookup-input");
+    const w = inp.value.trim();
+    if (!w) return;
+    inp.value = "";
+    lookupAndShowWord(w, "");
+  });
+  document.getElementById("btn-vocab-audio-review").addEventListener("click", startVocabAudioReview);
+  document.getElementById("btn-vocab-flashcard").addEventListener("click", startFlashcards);
+  document.getElementById("btn-vocab-export").addEventListener("click", exportVocabCsv);
+
+  // Flashcards
+  document.getElementById("btn-fc-close").addEventListener("click", () =>
+    document.getElementById("flashcard-box").classList.add("hidden")
+  );
+  document.getElementById("btn-fc-speak").addEventListener("click", () => {
+    const card = state.flashcards[state.flashcardIdx];
+    if (card) speakWordAloud(card.word);
+  });
+  document.getElementById("btn-fc-reveal").addEventListener("click", () => {
+    document.getElementById("fc-answer").classList.remove("hidden");
+  });
+  document.getElementById("btn-fc-peek-zh").addEventListener("click", () => {
+    document.getElementById("fc-zh-def").classList.remove("hidden");
+    document.getElementById("btn-fc-peek-zh").classList.add("hidden");
+  });
+  document.getElementById("btn-fc-again").addEventListener("click", () => {
+    state.flashcardIdx += 1;
+    renderCurrentFlashcard();
+  });
+  document.getElementById("btn-fc-know").addEventListener("click", () => {
+    const card = state.flashcards[state.flashcardIdx];
+    if (card) {
+      const target = state.vocab.find((v) => v.word.toLowerCase() === card.word.toLowerCase());
+      if (target) {
+        target.mastered = true;
+        saveVocabStore();
+      }
+    }
+    state.flashcardIdx += 1;
+    renderCurrentFlashcard();
   });
 
   // News chips
@@ -1381,8 +1868,7 @@ function bindEvents() {
   });
   document.getElementById("btn-refresh-news").addEventListener("click", () => loadNews(state.newsCategory));
   document.getElementById("btn-play-all-news").addEventListener("click", () => {
-    if (!state.newsItems.length) return;
-    playQueue(state.newsItems.slice(0, 5).map(newsToTrack), 0);
+    if (state.newsItems.length) playQueue(state.newsItems.slice(0, 5).map(newsToTrack), 0);
   });
 
   // Bible controls
@@ -1481,9 +1967,9 @@ function bindEvents() {
     if (q) searchLibriVox(q);
   });
 
-  document.getElementById("close-tracks-modal").addEventListener("click", () => {
-    document.getElementById("book-tracks-modal").classList.add("hidden");
-  });
+  document.getElementById("close-tracks-modal").addEventListener("click", () =>
+    document.getElementById("book-tracks-modal").classList.add("hidden")
+  );
 
   document.querySelectorAll("#talks-source-chips .chip").forEach((c) => {
     c.addEventListener("click", () => {
@@ -1493,7 +1979,7 @@ function bindEvents() {
     });
   });
 
-  // Custom TXT upload & play
+  // Custom TXT upload
   document.getElementById("custom-file").addEventListener("change", async (e) => {
     const file = e.target.files?.[0];
     if (!file) return;
@@ -1501,9 +1987,7 @@ function bindEvents() {
     document.getElementById("custom-title").value = file.name.replace(/\.txt$/i, "");
     const text = await file.text();
     document.getElementById("custom-text").value = text.slice(0, 12000);
-    if (text.length > 12000) {
-      showToast("文件较长，已自动载入前 12,000 字符供本次朗读", 3500);
-    }
+    if (text.length > 12000) showToast("文件较长，已自动载入前 12,000 字符供本次朗读", 3500);
   });
 
   const makeCustomTrack = () => {
@@ -1513,29 +1997,19 @@ function bindEvents() {
       showToast("请先粘贴英文内容或选择 .txt 文件");
       return null;
     }
-    return {
-      id: `custom_${Date.now()}`,
-      title,
-      source: "自导入英文文本",
-      badge: "自导入",
-      text,
-    };
+    return { id: `custom_${Date.now()}`, title, source: "自导入英文文本", badge: "自导入", text };
   };
 
   document.getElementById("btn-custom-play").addEventListener("click", () => {
     const t = makeCustomTrack();
-    if (t) {
-      playSingleTrack(t);
-      openPlayerSheet();
-    }
+    if (t) playSingleTrack(t);
   });
-
   document.getElementById("btn-custom-cache").addEventListener("click", () => {
     const t = makeCustomTrack();
     if (t) cacheTrackOffline(t);
   });
 
-  // Coach chat events
+  // Coach chat
   document.getElementById("btn-chat-send").addEventListener("click", () => {
     const input = document.getElementById("chat-input");
     const msg = input.value.trim();
@@ -1586,18 +2060,16 @@ function bindEvents() {
     audioEl.currentTime = Math.min(audioEl.duration || 0, (audioEl.currentTime || 0) + 15);
   });
   document.getElementById("seek-slider").addEventListener("input", (e) => {
-    if (audioEl.duration) {
-      audioEl.currentTime = (parseFloat(e.target.value) / 100) * audioEl.duration;
-    }
+    if (audioEl.duration) audioEl.currentTime = (parseFloat(e.target.value) / 100) * audioEl.duration;
   });
   document.getElementById("player-speed").addEventListener("change", (e) => {
     state.settings.speed = parseFloat(e.target.value);
     localStorage.setItem("er_speed", String(state.settings.speed));
     audioEl.playbackRate = state.settings.speed;
   });
-  document.getElementById("sleep-timer-select").addEventListener("change", (e) => {
-    setSleepTimer(parseInt(e.target.value, 10));
-  });
+  document.getElementById("sleep-timer-select").addEventListener("change", (e) =>
+    setSleepTimer(parseInt(e.target.value, 10))
+  );
   document.getElementById("btn-expand-player").addEventListener("click", openPlayerSheet);
   document.getElementById("btn-expand-icon").addEventListener("click", openPlayerSheet);
   document.getElementById("btn-collapse-player").addEventListener("click", closePlayerSheet);
@@ -1607,8 +2079,7 @@ function bindEvents() {
   });
   document.getElementById("btn-ask-ai-current").addEventListener("click", () => {
     const cur = state.queue[state.queueIndex];
-    if (!cur) return;
-    jumpToCoachWithContext(cur.title, cur.text || cur.title, "news_chat");
+    if (cur) jumpToCoachWithContext(cur.title, cur.text || cur.title, "news_chat");
   });
 }
 
@@ -1621,6 +2092,8 @@ async function init() {
 
   bindEvents();
   document.getElementById("player-speed").value = String(state.settings.speed);
+  syncEnOnlyCheckboxes(state.settings.enOnlyMode);
+  updateAiStatusIndicator();
 
   try {
     state.voices = await apiGet("/api/voices");
@@ -1630,6 +2103,7 @@ async function init() {
   } catch (e) {}
 
   renderOfflineHub();
+  renderVocabList();
   await Promise.allSettled([loadNews("all"), initBible(), initCuratedBooks(), initCoach()]);
 }
 

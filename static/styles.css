@@ -1054,26 +1054,251 @@ select:focus, input:focus, textarea:focus {
 }
 
 .word-popup-header strong {
-  font-size: 19px;
+  font-size: 20px;
   color: var(--accent);
 }
 
-.wp-zh {
-  font-size: 16px;
-  font-weight: 700;
-  margin-bottom: 4px;
+.wp-en {
+  font-size: 14.5px;
+  color: #f8fafc;
+  line-height: 1.55;
+  margin-bottom: 6px;
 }
 
-.wp-en {
-  font-size: 13px;
-  color: #cbd5e1;
+.wp-zh {
+  font-size: 15px;
+  font-weight: 700;
+  color: #93c5fd;
+  margin-bottom: 4px;
 }
 
 .wp-example {
   margin-top: 6px;
-  font-size: 12.5px;
+  font-size: 13px;
   font-style: italic;
   color: var(--text-muted);
+  line-height: 1.5;
+}
+
+.wp-saved-badge {
+  margin-top: 10px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
+  font-size: 12px;
+  color: #86efac;
+}
+
+/* ==================== AI Status Dot & Homepage Director ==================== */
+.status-dot {
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #64748b;
+}
+
+.status-dot.ok {
+  background: var(--success);
+  box-shadow: 0 0 8px rgba(34, 197, 94, 0.7);
+}
+
+.ai-director {
+  margin-bottom: 14px;
+  background: linear-gradient(135deg, rgba(30, 41, 59, 0.96), rgba(21, 27, 41, 0.98));
+  border: 1px solid rgba(96, 165, 250, 0.35);
+}
+
+.director-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-bottom: 10px;
+}
+
+.director-title {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.director-title strong {
+  font-size: 16px;
+  color: var(--accent);
+}
+
+.director-composer {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+
+.director-composer input {
+  flex: 1;
+}
+
+.director-quick-chips {
+  margin-top: 10px;
+}
+
+.director-reply {
+  margin-top: 10px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: rgba(59, 130, 246, 0.12);
+  border: 1px solid rgba(59, 130, 246, 0.3);
+  font-size: 14px;
+}
+
+.director-reply .dr-en {
+  color: #f8fafc;
+  font-weight: 600;
+}
+
+.director-reply .dr-zh {
+  color: #cbd5e1;
+  font-size: 13px;
+  margin-top: 3px;
+}
+
+/* ==================== Always-Visible Live Reader Panel ==================== */
+.live-reader {
+  margin-bottom: 14px;
+  border-color: rgba(245, 176, 65, 0.42);
+  background: rgba(27, 34, 52, 0.96);
+}
+
+.live-reader-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.live-reader-title-wrap {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.live-reader-body {
+  margin-top: 12px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border);
+  max-height: 300px;
+  overflow-y: auto;
+}
+
+/* ==================== Vocabulary Notebook & Flashcards ==================== */
+.vocab-toolbar {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.vocab-controls-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.vocab-word-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.vocab-word-head h3 {
+  margin: 0;
+  font-size: 19px;
+  color: var(--accent);
+}
+
+.vocab-en-def {
+  font-size: 14.5px;
+  color: #f1f5f9;
+  line-height: 1.55;
+  margin: 6px 0 4px;
+}
+
+.vocab-zh-def {
+  font-size: 14px;
+  font-weight: 600;
+  color: #93c5fd;
+  margin: 4px 0;
+}
+
+.vocab-example {
+  font-size: 12.5px;
+  color: var(--text-muted);
+  font-style: italic;
+  margin-top: 6px;
+}
+
+.flashcard-box {
+  margin-top: 14px;
+  text-align: center;
+  padding: 24px 18px;
+  border-color: rgba(245, 176, 65, 0.5);
+}
+
+.flashcard-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 14px;
+}
+
+.flashcard-word {
+  font-size: 32px;
+  font-weight: 800;
+  color: var(--accent);
+  letter-spacing: 0.4px;
+}
+
+.flashcard-answer {
+  margin-top: 14px;
+  padding-top: 14px;
+  border-top: 1px solid var(--border);
+  text-align: left;
+  max-width: 600px;
+  margin-left: auto;
+  margin-right: auto;
+}
+
+.fc-en-def {
+  font-size: 16.5px;
+  color: #f8fafc;
+  margin-bottom: 8px;
+}
+
+.fc-zh-def {
+  font-size: 15.5px;
+  font-weight: 700;
+  color: #93c5fd;
+  margin-bottom: 8px;
+}
+
+.fc-example {
+  font-size: 13.5px;
+  color: var(--text-muted);
+  font-style: italic;
+}
+
+@media (max-width: 820px) {
+  .director-composer {
+    flex-wrap: wrap;
+  }
+  .director-composer input {
+    flex: 1 1 170px;
+  }
 }
 
 /* ==================== Modals ==================== */

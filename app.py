@@ -739,21 +739,33 @@ async def define_word(
 
     await asyncio.gather(lookup_dict(), lookup_zh())
 
-    # If user provided free Gemini API key and context, enrich with natural Chinese explanation
-    if x_gemini_key and (context or not zh_meaning):
+    # If user provided free Gemini API key, enrich with clear learner-friendly English + Chinese definitions
+    example_zh = ""
+    if x_gemini_key:
         try:
             prompt = (
-                f"Give a very brief Chinese meaning (max 25 Chinese chars) and 1 simple American English example "
-                f"for the word/phrase '{clean_word}'"
-                + (f" in the context: '{context[:220]}'" if context else "")
-                + '. Return JSON only: {"zh": "...", "example": "..."}'
+                f"You are an English-Chinese learner's dictionary for a Chinese speaker living in the US.\n"
+                f"Define the English word/phrase '{clean_word}'"
+                + (f" in the context: '{context[:240]}'" if context else "")
+                + ".\nReturn strict JSON only with these string keys:\n"
+                '- "phonetic": American IPA phonetic (e.g. /ˈviːtoʊ/)\n'
+                '- "en_def": Clear, simple, plain English definition (1 short sentence, easy for an intermediate learner to read without Chinese)\n'
+                '- "zh": Concise accurate Chinese meaning (max 25 Chinese chars, include part of speech like "v. 否决；n. 否决权")\n'
+                '- "example": 1 natural everyday American English example sentence using this word\n'
+                '- "example_zh": Chinese translation of the example sentence'
             )
             raw = await _call_gemini(x_gemini_key, [{"role": "user", "parts": [{"text": prompt}]}], json_mode=True)
             parsed = json.loads(raw)
+            if parsed.get("phonetic") and not phonetic:
+                phonetic = parsed["phonetic"]
+            if parsed.get("en_def"):
+                en_def = parsed["en_def"]
             if parsed.get("zh"):
                 zh_meaning = parsed["zh"]
-            if parsed.get("example") and not example:
+            if parsed.get("example"):
                 example = parsed["example"]
+            if parsed.get("example_zh"):
+                example_zh = parsed["example_zh"]
         except Exception:
             pass
 
@@ -761,8 +773,9 @@ async def define_word(
         "word": clean_word,
         "phonetic": phonetic,
         "zh": zh_meaning or "暂无中文释义",
-        "en_def": en_def,
+        "en_def": en_def or "English definition unavailable.",
         "example": example,
+        "example_zh": example_zh,
     }
     if not context:
         cache_set(cache_key, result, ttl=86400)
@@ -822,6 +835,162 @@ class ChatRequest(BaseModel):
     history: list[dict[str, str]] = []
     context_text: str | None = None
     voice: str = "en-US-AvaNeural"
+
+
+@app.post("/api/ai/test")
+async def ai_test_key(x_gemini_key: str | None = Header(default=None)) -> dict[str, Any]:
+    raw = await _call_gemini(
+        x_gemini_key or "",
+        [{"role": "user", "parts": [{"text": 'Reply with JSON only: {"ok": true, "greeting": "Hello! Your AI English radio assistant is ready."}'}]}],
+        json_mode=True,
+    )
+    try:
+        parsed = json.loads(raw)
+    except Exception:
+        parsed = {"ok": True, "greeting": raw[:120]}
+    return {"ok": True, "greeting": parsed.get("greeting", "AI 连接成功！")}
+
+
+class CommandRequest(BaseModel):
+    message: str = ""
+    audio_base64: str | None = None
+    audio_mime: str | None = None
+    current_title: str = ""
+    current_text: str = ""
+    is_playing: bool = False
+    voice: str = "en-US-AndrewNeural"
+
+
+def _local_fallback_command(msg: str) -> dict[str, Any]:
+    low = msg.strip().lower()
+    if any(k in low for k in ["暂停", "停一下", "pause"]):
+        return {"user_transcript": msg, "action": "pause", "params": {}, "reply_zh": "好的，已为你暂停播放。", "reply_en": "Paused playback."}
+    if any(k in low for k in ["关闭", "停止", "关掉", "stop", "shut"]):
+        return {"user_transcript": msg, "action": "stop", "params": {}, "reply_zh": "好的，已停止播放。", "reply_en": "Stopped playback."}
+    if any(k in low for k in ["继续", "播放", "resume", "play"]):
+        if not any(k in low for k in ["新闻", "圣经", "基督山", "传记", "历史", "演讲", "ted", "睡前", "news", "bible"]):
+            return {"user_transcript": msg, "action": "resume", "params": {}, "reply_zh": "好的，继续为你播放。", "reply_en": "Resuming playback."}
+    if any(k in low for k in ["下一条", "下一首", "下一章", "换一个", "next"]):
+        return {"user_transcript": msg, "action": "next", "params": {}, "reply_zh": "好的，切换到下一条。", "reply_en": "Skipping to the next track."}
+    if any(k in low for k in ["上一条", "上一首", "上一章", "prev"]):
+        return {"user_transcript": msg, "action": "prev", "params": {}, "reply_zh": "好的，回到上一条。", "reply_en": "Going back to the previous track."}
+    if any(k in low for k in ["睡前", "睡觉", "bedtime", "sleep"]):
+        m = re.search(r"(\d+)", low)
+        mins = int(m.group(1)) if m else 30
+        return {"user_transcript": msg, "action": "start_bedtime", "params": {"minutes": mins}, "reply_zh": f"晚安！已开启睡前连播，{mins} 分钟后自动关闭。", "reply_en": f"Good night! Starting bedtime radio for {mins} minutes."}
+    if any(k in low for k in ["定时", "分钟后", "timer"]):
+        m = re.search(r"(\d+)", low)
+        mins = int(m.group(1)) if m else 30
+        return {"user_transcript": msg, "action": "set_timer", "params": {"minutes": mins}, "reply_zh": f"已设置 {mins} 分钟后自动停止播放。", "reply_en": f"Sleep timer set for {mins} minutes."}
+    if any(k in low for k in ["慢一点", "慢点", "slower"]):
+        return {"user_transcript": msg, "action": "set_speed", "params": {"speed": 0.85}, "reply_zh": "好的，已将语速放慢到 0.85x。", "reply_en": "Slowed playback speed to 0.85x."}
+    if any(k in low for k in ["快一点", "快点", "faster"]):
+        return {"user_transcript": msg, "action": "set_speed", "params": {"speed": 1.15}, "reply_zh": "好的，已将语速调快到 1.15x。", "reply_en": "Increased playback speed to 1.15x."}
+    if any(k in low for k in ["圣经", "诗篇", "创世记", "bible", "psalm", "genesis"]):
+        book = "PSA" if "诗篇" in low or "psalm" in low else ("JHN" if "约翰" in low else "GEN")
+        m = re.search(r"(\d+)", low)
+        ch = int(m.group(1)) if m else (23 if book == "PSA" else 0)
+        return {"user_transcript": msg, "action": "play_bible", "params": {"book": book, "chapter": ch, "bedtime_story": False}, "reply_zh": "好的，正在为你打开现代英语圣经并开始朗读。", "reply_en": "Opening the modern English Bible now."}
+    if any(k in low for k in ["基督山", "monte cristo"]):
+        return {"user_transcript": msg, "action": "play_book", "params": {"query": "Count of Monte Cristo"}, "reply_zh": "好的，正在为你调出《基督山伯爵》真人英文有声书。", "reply_en": "Loading The Count of Monte Cristo audiobook."}
+    if any(k in low for k in ["富兰克林", "franklin"]):
+        return {"user_transcript": msg, "action": "play_book", "params": {"query": "Autobiography of Benjamin Franklin"}, "reply_zh": "好的，正在调出《富兰克林自传》有声书。", "reply_en": "Loading Benjamin Franklin's Autobiography."}
+    if any(k in low for k in ["林肯", "lincoln"]):
+        return {"user_transcript": msg, "action": "play_book", "params": {"query": "Life of Abraham Lincoln"}, "reply_zh": "好的，正在调出《林肯传》有声书。", "reply_en": "Loading Abraham Lincoln biography."}
+    if any(k in low for k in ["历史", "世界简史", "history"]):
+        return {"user_transcript": msg, "action": "play_talks", "params": {"source": "history"}, "reply_zh": "好的，正在为你播放英文历史播客。", "reply_en": "Playing the English history podcast."}
+    if any(k in low for k in ["ted", "演讲"]):
+        return {"user_transcript": msg, "action": "play_talks", "params": {"source": "ted"}, "reply_zh": "好的，正在为你播放最新 TED Talks Daily 演讲。", "reply_en": "Playing TED Talks Daily."}
+    if any(k in low for k in ["新闻", "中国", "特朗普", "美国", "国际", "news", "china", "trump"]):
+        cat = "china" if any(k in low for k in ["中国", "china"]) else ("us" if any(k in low for k in ["美国", "特朗普", "国会", "trump", "us"]) else ("world" if any(k in low for k in ["国际", "冲突", "world"]) else "all"))
+        return {"user_transcript": msg, "action": "play_news", "params": {"category": cat}, "reply_zh": "好的，马上为你播报最新英文时事新闻。", "reply_en": "Playing the latest English news briefing now."}
+    if any(k in low for k in ["单词簿", "单词本", "复习", "vocab"]):
+        return {"user_transcript": msg, "action": "open_vocab", "params": {}, "reply_zh": "好的，已为你打开单词簿。", "reply_en": "Opening your Vocabulary Notebook."}
+    if any(k in low for k in ["看病", "医生", "修车", "购物", "餐厅", "机场", "口语", "翻译"]):
+        sc = "doctor" if any(k in low for k in ["看病", "医生"]) else ("car_repair" if "修车" in low else ("shopping" if "购物" in low else ("restaurant" if "餐厅" in low else ("airport" if "机场" in low else ("translator" if "翻译" in low else "smalltalk")))))
+        return {"user_transcript": msg, "action": "open_coach", "params": {"scenario_id": sc}, "reply_zh": "好的，已为你切换到对应口语练习场景。", "reply_en": "Switching to your English speaking practice scenario."}
+    return {"user_transcript": msg, "action": "chat_reply", "params": {}, "reply_zh": "请先在右上角「设置」中填入免费 Google AI Studio API Key，我就能听懂你的任意自然对话啦！你也可以直接说「播中国新闻」「播圣经」「听基督山伯爵」「暂停」。", "reply_en": "Please add your free Google AI Studio API key in Settings for full AI conversations."}
+
+
+@app.post("/api/ai/command")
+async def ai_command(
+    req: CommandRequest,
+    x_gemini_key: str | None = Header(default=None),
+) -> dict[str, Any]:
+    # If no Gemini API key, use fast built-in intent matcher for text commands
+    if not x_gemini_key or len(x_gemini_key.strip()) < 10:
+        if req.audio_base64:
+            raise HTTPException(status_code=401, detail="语音对话需要先在右上角「设置」中填入免费的 Google AI Studio API Key")
+        return _local_fallback_command(req.message)
+
+    sys_prompt = (
+        "You are the smart voice/text controller and English tutor for 'My English Radio', a personal English radio app.\n"
+        "The user speaks/writes in Chinese or English to choose programs, start/stop/control playback, look up words, or ask questions.\n"
+        f"Current player status: playing={req.is_playing}, title='{req.current_title}'.\n"
+        + (f"Current track excerpt: {req.current_text[:1200]}\n" if req.current_text else "")
+        + "\nChoose the best action from this exact list:\n"
+        '- "play_news": params {"category": "all"|"us"|"world"|"china"|"podcasts"}\n'
+        '- "play_bible": params {"book": 3-letter USFM code like "GEN","EXO","PSA","PRO","MAT","LUK","JHN","1CO","1SA","DAN" or "" for current/last book, "chapter": integer or 0 for current/last chapter, "bedtime_story": boolean}\n'
+        '- "play_book": params {"query": English book title or author to search on LibriVox, e.g. "Count of Monte Cristo", "Autobiography of Benjamin Franklin", "Short History of the World", "Great Gatsby", "Sherlock Holmes", "Life of Abraham Lincoln", "Story of My Life", "Art of War"}\n'
+        '- "play_talks": params {"source": "ted"|"bbc6min"|"voa_stories"|"history"}\n'
+        '- "start_bedtime": params {"minutes": 15|30|45|60}\n'
+        '- "pause": params {}\n'
+        '- "resume": params {}\n'
+        '- "stop": params {}\n'
+        '- "next": params {}\n'
+        '- "prev": params {}\n'
+        '- "set_speed": params {"speed": number between 0.75 and 1.25}\n'
+        '- "set_timer": params {"minutes": 0|15|30|45|60|-1}\n'
+        '- "open_coach": params {"scenario_id": "doctor"|"car_repair"|"shopping"|"restaurant"|"airport"|"smalltalk"|"news_chat"|"translator"}\n'
+        '- "open_vocab": params {} (when user asks to open or review their vocabulary notebook)\n'
+        '- "define_word": params {"word": single English word/phrase the user asked to define}\n'
+        '- "chat_reply": params {} (when user asks a question, wants translation, or chats about the current news/story)\n\n'
+        "Return strict JSON only:\n"
+        '{"user_transcript": "...", "action": "...", "params": {...}, "reply_en": "short natural English reply (1-2 sentences)", "reply_zh": "简短友好中文回复(1-2句)"}'
+    )
+
+    user_parts: list[dict[str, Any]] = []
+    if req.audio_base64:
+        mime = (req.audio_mime or "audio/webm").split(";")[0].strip()
+        user_parts.append({"inlineData": {"mimeType": mime, "data": req.audio_base64}})
+        user_parts.append({"text": req.message or "Transcribe what I said in user_transcript and return the action JSON."})
+    else:
+        user_parts.append({"text": req.message.strip()})
+
+    raw = await _call_gemini(
+        x_gemini_key,
+        [{"role": "user", "parts": user_parts}],
+        system_instruction=sys_prompt,
+        json_mode=True,
+    )
+    try:
+        parsed = json.loads(raw)
+    except Exception:
+        parsed = {
+            "user_transcript": req.message or "(语音指令)",
+            "action": "chat_reply",
+            "params": {},
+            "reply_en": raw[:300],
+            "reply_zh": "",
+        }
+
+    # For pure chat_reply, synthesize natural American English audio so user hears the answer immediately
+    audio_url = None
+    if parsed.get("action") == "chat_reply" and parsed.get("reply_en"):
+        try:
+            mp3_bytes = await _generate_tts_bytes(parsed["reply_en"], req.voice, "-5%")
+            audio_url = "data:audio/mpeg;base64," + base64.b64encode(mp3_bytes).decode("ascii")
+        except Exception:
+            audio_url = None
+
+    return {
+        "user_transcript": parsed.get("user_transcript") or req.message or "(语音指令)",
+        "action": parsed.get("action", "chat_reply"),
+        "params": parsed.get("params") or {},
+        "reply_en": parsed.get("reply_en", ""),
+        "reply_zh": parsed.get("reply_zh", ""),
+        "audio_url": audio_url,
+    }
 
 
 @app.post("/api/ai/chat")

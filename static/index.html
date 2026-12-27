@@ -20,18 +20,15 @@
       <span class="brand-icon">🎧</span>
       <div>
         <h1>我的英文电台</h1>
-        <p class="brand-sub">新闻 · 现代圣经 · 有声书 · 口语教练</p>
+        <p class="brand-sub">对话点播 · 同步文字点词 · 单词簿 · 口语伴侣</p>
       </div>
     </div>
     <div class="header-actions">
       <button id="btn-bedtime-radio" class="pill-btn accent" title="一键编排今晚新闻+圣经连播并开启30分钟定时">
         🌙 睡前连播
       </button>
-      <button id="btn-voice-cmd" class="pill-btn" title="免提语音指令切台">
-        🎙️ 语音切台
-      </button>
-      <button id="btn-settings" class="pill-btn" title="设置 Gemini API Key 与声音">
-        ⚙️ 设置
+      <button id="btn-settings" class="pill-btn" title="设置并测试 Google API Key 与声音">
+        <span id="ai-status-dot" class="status-dot"></span> ⚙️ 设置
       </button>
     </div>
   </header>
@@ -42,11 +39,70 @@
     <button class="nav-tab" data-tab="bible">📖 现代圣经</button>
     <button class="nav-tab" data-tab="books">📚 听书演讲</button>
     <button class="nav-tab" data-tab="coach">🗣️ 口语对话</button>
+    <button class="nav-tab" data-tab="vocab">📒 单词簿 <span id="vocab-badge" class="badge hidden">0</span></button>
     <button class="nav-tab" data-tab="offline">✈️ 离线 <span id="offline-badge" class="badge hidden">0</span></button>
   </nav>
 
   <!-- Main Content Container -->
   <main class="main-content">
+
+    <!-- ==================== HOMEPAGE AI DIALOGUE COMMAND BAR ==================== -->
+    <section class="ai-director card" aria-label="AI 对话选台控制台">
+      <div class="director-top">
+        <div class="director-title">
+          <strong>🤖 AI 电台对话助手</strong>
+          <span class="hint-text">直接说或打字就能点播、切台、暂停/关闭、查词或提问</span>
+        </div>
+        <button id="btn-test-ai-quick" class="btn-ghost small" title="测试 Google API Key 是否正常">🧪 检测 AI</button>
+      </div>
+
+      <div class="director-composer">
+        <button id="btn-director-mic" class="mic-btn" title="点一下开口说话，再点一下发送">
+          🎙️ <span id="director-mic-label">说话点播</span>
+        </button>
+        <input
+          type="text"
+          id="director-input"
+          placeholder="例如：播今天中国新闻 / 读诗篇23篇 / 听基督山伯爵 / 30分钟睡前连播 / 暂停 / veto什么意思"
+        />
+        <button id="btn-director-send" class="btn-primary">发送</button>
+      </div>
+
+      <div class="chip-row director-quick-chips">
+        <button class="chip" data-cmd="播今天的中国相关新闻">🇨🇳 播中国新闻</button>
+        <button class="chip" data-cmd="播美国政治新闻">🇺🇸 美国政治</button>
+        <button class="chip" data-cmd="读现代英语圣经">📖 读现代圣经</button>
+        <button class="chip" data-cmd="放基督山伯爵">📚 基督山伯爵</button>
+        <button class="chip" data-cmd="放TED演讲">🎤 TED 演讲</button>
+        <button class="chip" data-cmd="开启30分钟睡前连播">🌙 30分睡前连播</button>
+        <button class="chip" data-cmd="暂停">⏸ 暂停</button>
+        <button class="chip" data-cmd="关闭播放">⏹ 关闭</button>
+      </div>
+
+      <div id="director-reply" class="director-reply hidden"></div>
+    </section>
+
+    <!-- ==================== LIVE READING SYNCED TEXT PANEL ==================== -->
+    <section id="live-reader-panel" class="live-reader card hidden">
+      <div class="live-reader-header">
+        <div class="live-reader-title-wrap">
+          <span class="mini-badge" id="lr-badge">正在朗读</span>
+          <strong id="lr-title">当前节目</strong>
+        </div>
+        <div class="bar-actions">
+          <label class="toggle-label small">
+            <input type="checkbox" id="lr-en-only" />
+            <span>查词纯英模式</span>
+          </label>
+          <button id="btn-lr-ask" class="btn-accent small">🗣️ 问 AI</button>
+          <button id="btn-lr-toggle" class="btn-ghost small">收起文字</button>
+        </div>
+      </div>
+      <div id="lr-body" class="live-reader-body">
+        <p class="hint-text" style="margin-bottom:8px">💡 朗读时同步显示文字：点击任意英文单词即可听发音、看英汉双解，并自动收入「📒 单词簿」</p>
+        <div id="lr-text" class="verses-body"></div>
+      </div>
+    </section>
 
     <!-- ==================== TAB 1: DAILY NEWS ==================== -->
     <section id="tab-news" class="tab-panel active">
@@ -103,7 +159,7 @@
         <div class="reader-header">
           <div>
             <h2 id="bible-title">加载中...</h2>
-            <p class="hint-text">提示：点击任意英文单词即可查看中文释义和美音发音</p>
+            <p class="hint-text">提示：点击任意英文单词即可听发音、查看英汉双解，并自动加入单词簿</p>
           </div>
           <div class="chapter-nav">
             <button id="btn-bible-prev" class="btn-ghost small">← 上一章</button>
@@ -155,8 +211,8 @@
       <!-- Sub-panel: Custom Text / TXT Book Import -->
       <div id="books-sub-custom" class="sub-panel">
         <div class="card">
-          <h3>导入任意英文文章或 `.txt` 电子书</h3>
-          <p class="hint-text">粘贴英文文本或选择本地 `.txt` 文件，立刻转成自然美音朗读、同步点词翻译、还能离线保存。</p>
+          <h3>导入任意英文文章或 .txt 电子书</h3>
+          <p class="hint-text">粘贴英文文本或选择本地 .txt 文件，立刻转成自然美音朗读、同步显示文字点词查意、还能离线保存。</p>
           <div class="form-stack">
             <input type="text" id="custom-title" placeholder="标题（例如：My Reading Chapter 1）" />
             <div class="file-row">
@@ -207,7 +263,7 @@
           <div class="chat-header">
             <div>
               <h3 id="chat-scenario-title">🩺 看医生与药房拿药</h3>
-              <p id="chat-scenario-sub" class="hint-text">直接按住下方麦克风开口说英文或中文，AI 会用自然美音回复并帮你纠错</p>
+              <p id="chat-scenario-sub" class="hint-text">直接点麦克风开口说英文或中文，AI 会用自然美音回复并帮你纠错</p>
             </div>
             <div class="bar-actions">
               <label class="toggle-label small">
@@ -244,7 +300,70 @@
       </div>
     </section>
 
-    <!-- ==================== TAB 5: OFFLINE HUB (AIRPORT / CAR / FLIGHT) ==================== -->
+    <!-- ==================== TAB 5: VOCABULARY NOTEBOOK ==================== -->
+    <section id="tab-vocab" class="tab-panel">
+      <div class="card vocab-toolbar">
+        <div class="section-bar" style="margin-bottom:10px">
+          <div>
+            <h2 style="margin:0;font-size:19px">📒 我的单词簿（自动收集所有查过的词）</h2>
+            <p class="hint-text">同时保留英文解释 + 中文解释，可随时切到「纯英进阶模式」逐步过渡到只看英文释义！</p>
+          </div>
+          <div class="bar-actions">
+            <button id="btn-vocab-audio-review" class="btn-primary small">🎧 磨耳朵连播复习</button>
+            <button id="btn-vocab-flashcard" class="btn-accent small">🃏 闪卡抽查</button>
+            <button id="btn-vocab-export" class="btn-ghost small">⬇️ 导出 CSV</button>
+          </div>
+        </div>
+
+        <div class="vocab-controls-row">
+          <div class="chip-row" id="vocab-filter-chips">
+            <button class="chip active" data-vf="all">全部单词</button>
+            <button class="chip" data-vf="learning">🔁 待复习</button>
+            <button class="chip" data-vf="mastered">✅ 已掌握</button>
+          </div>
+
+          <div class="bar-actions">
+            <label class="toggle-label">
+              <input type="checkbox" id="vocab-en-only" />
+              <span>🇺🇸 纯英进阶模式（隐藏中文，点偷看才显示）</span>
+            </label>
+          </div>
+        </div>
+
+        <form id="vocab-lookup-form" class="search-bar" style="margin-top:10px;margin-bottom:0">
+          <input type="text" id="vocab-lookup-input" placeholder="手动查一个新英文单词并收入单词簿（如 tariff, bipartisan, resilient...）" />
+          <button type="submit" class="btn-primary small">查词并收录</button>
+        </form>
+      </div>
+
+      <!-- Flashcard Review Box -->
+      <div id="flashcard-box" class="card flashcard-box hidden">
+        <div class="flashcard-top">
+          <span id="fc-progress" class="tag amber">第 1 / 5 词</span>
+          <button id="btn-fc-close" class="btn-ghost small">退出抽查</button>
+        </div>
+        <div class="flashcard-word" id="fc-word">word</div>
+        <div class="hint-text" id="fc-phonetic" style="font-size:15px"></div>
+        <div style="margin:14px 0">
+          <button id="btn-fc-speak" class="btn-ghost">🔊 听美音发音</button>
+          <button id="btn-fc-reveal" class="btn-primary">👀 显示释义</button>
+        </div>
+        <div id="fc-answer" class="flashcard-answer hidden">
+          <div class="fc-en-def" id="fc-en-def"></div>
+          <div class="fc-zh-def" id="fc-zh-def"></div>
+          <button id="btn-fc-peek-zh" class="btn-ghost small hidden">偷看中文释义</button>
+          <div class="fc-example" id="fc-example"></div>
+          <div class="bar-actions" style="justify-content:center;margin-top:14px">
+            <button id="btn-fc-again" class="btn-ghost">🔁 还不熟，下次再考</button>
+            <button id="btn-fc-know" class="btn-accent">✅ 记住了！标为已掌握</button>
+          </div>
+        </div>
+      </div>
+
+      <div id="vocab-list" class="card-grid" style="margin-top:14px"></div>
+    </section>
+
+    <!-- ==================== TAB 6: OFFLINE HUB (AIRPORT / CAR / FLIGHT) ==================== -->
     <section id="tab-offline" class="tab-panel">
       <div class="section-bar">
         <div>
@@ -268,7 +387,7 @@
         <span class="mini-badge" id="player-source-badge">电台</span>
         <div class="mini-titles">
           <div id="mini-title" class="mini-title">准备就绪</div>
-          <div id="mini-meta" class="mini-meta">点开查看同步字幕 · 点词查翻译</div>
+          <div id="mini-meta" class="mini-meta">点开查看全屏同步字幕 · 点词查翻译</div>
         </div>
       </div>
       <div class="mini-controls">
@@ -294,7 +413,7 @@
 
     <div class="sheet-body">
       <h2 id="sheet-title" class="sheet-track-title"></h2>
-      <p class="hint-text">提示：点击下方任意英文单词可立刻查看中文解释和发音</p>
+      <p class="hint-text">提示：点击下方任意英文单词即可听发音、查看英汉双解，并自动存入「📒 单词簿」</p>
       <div id="sheet-transcript" class="sheet-transcript"></div>
 
       <!-- Playback Queue -->
@@ -345,7 +464,7 @@
     </div>
   </div>
 
-  <!-- ==================== TAP-TO-DEFINE WORD POPUP ==================== -->
+  <!-- ==================== TAP-TO-DEFINE BILINGUAL WORD POPUP ==================== -->
   <div id="word-popup" class="word-popup hidden">
     <div class="word-popup-header">
       <div>
@@ -353,13 +472,17 @@
         <span id="wp-phonetic" class="hint-text"></span>
       </div>
       <div class="bar-actions">
-        <button id="wp-speak" class="btn-ghost small">🔊 发音</button>
+        <button id="wp-speak" class="btn-accent small">🔊 发音</button>
         <button id="wp-close" class="icon-btn small">✕</button>
       </div>
     </div>
-    <div id="wp-zh" class="wp-zh">查询中...</div>
     <div id="wp-en" class="wp-en"></div>
+    <div id="wp-zh-wrap">
+      <div id="wp-zh" class="wp-zh">查询中...</div>
+      <button id="wp-peek-zh" class="btn-ghost small hidden" style="margin-top:4px">👀 显示中文释义</button>
+    </div>
     <div id="wp-example" class="wp-example"></div>
+    <div id="wp-saved-badge" class="wp-saved-badge">✅ 已自动收入「📒 单词簿」</div>
   </div>
 
   <!-- ==================== SETTINGS MODAL ==================== -->
@@ -374,12 +497,17 @@
           <span>Google AI Studio 免费 API Key（仅保存在你自己的手机/电脑浏览器里）</span>
           <input type="password" id="setting-gemini-key" placeholder="AIzaSy..." autocomplete="off" />
           <small class="hint-text">
-            免费获取步骤：打开 <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener">aistudio.google.com/apikey</a> → 用你的 Google 账号登录 → 点击「Create API key」→ 复制粘贴到这里即可（个人日常使用免费）。
+            免费获取：打开 <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener">aistudio.google.com/apikey</a> → 登录 Google → 点「Create API key」复制粘贴到这里。
           </small>
         </label>
 
+        <div class="bar-actions">
+          <button id="btn-test-api-key" class="btn-accent small" type="button">🧪 测试 API Key 是否管用</button>
+          <span id="api-key-test-result" class="hint-text"></span>
+        </div>
+
         <label class="field">
-          <span>默认美音播音员（用于新闻、圣经与 AI 回复）</span>
+          <span>默认美音播音员（用于新闻、圣经、单词朗读与 AI 回复）</span>
           <select id="setting-voice"></select>
         </label>
 
@@ -394,14 +522,10 @@
           </select>
         </label>
 
-        <div class="tip-box">
-          <strong>📱 iPhone 最佳使用技巧：</strong>
-          <ul>
-            <li>在 Safari 打开本网页 → 点底部「分享」图标 → 选「添加到主屏幕」，即可像原生 App 一样全屏使用。</li>
-            <li>支持 <strong>iPhone 锁屏播放、AirPods 耳机、车载蓝牙、蓝牙音箱</strong>，锁屏界面可直接暂停/切下一首。</li>
-            <li>去机场或开车前，给想听的新闻/圣经/章节点一下 <strong>✈️ 离线缓存</strong>，无网照常播放。</li>
-          </ul>
-        </div>
+        <label class="toggle-label">
+          <input type="checkbox" id="setting-auto-pronounce" checked />
+          <span>点击生词查词典时自动朗读美音发音</span>
+        </label>
 
         <button id="btn-save-settings" class="btn-primary">保存设置</button>
       </div>
