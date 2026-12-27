@@ -1,0 +1,416 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="theme-color" content="#0d111a" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="英文电台" />
+  <link rel="manifest" href="/manifest.json" />
+  <link rel="apple-touch-icon" href="/static/icon.svg" />
+  <link rel="icon" type="image/svg+xml" href="/static/icon.svg" />
+  <title>My English Radio · 个人英文电台与口语助手</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <!-- Top App Header -->
+  <header class="app-header">
+    <div class="brand">
+      <span class="brand-icon">🎧</span>
+      <div>
+        <h1>我的英文电台</h1>
+        <p class="brand-sub">新闻 · 现代圣经 · 有声书 · 口语教练</p>
+      </div>
+    </div>
+    <div class="header-actions">
+      <button id="btn-bedtime-radio" class="pill-btn accent" title="一键编排今晚新闻+圣经连播并开启30分钟定时">
+        🌙 睡前连播
+      </button>
+      <button id="btn-voice-cmd" class="pill-btn" title="免提语音指令切台">
+        🎙️ 语音切台
+      </button>
+      <button id="btn-settings" class="pill-btn" title="设置 Gemini API Key 与声音">
+        ⚙️ 设置
+      </button>
+    </div>
+  </header>
+
+  <!-- Main Navigation Tabs -->
+  <nav class="main-nav" role="tablist">
+    <button class="nav-tab active" data-tab="news">📰 时事新闻</button>
+    <button class="nav-tab" data-tab="bible">📖 现代圣经</button>
+    <button class="nav-tab" data-tab="books">📚 听书演讲</button>
+    <button class="nav-tab" data-tab="coach">🗣️ 口语对话</button>
+    <button class="nav-tab" data-tab="offline">✈️ 离线 <span id="offline-badge" class="badge hidden">0</span></button>
+  </nav>
+
+  <!-- Main Content Container -->
+  <main class="main-content">
+
+    <!-- ==================== TAB 1: DAILY NEWS ==================== -->
+    <section id="tab-news" class="tab-panel active">
+      <div class="section-bar">
+        <div class="chip-row" id="news-chips">
+          <button class="chip active" data-cat="all">全部热点</button>
+          <button class="chip" data-cat="us">🇺🇸 美国政治</button>
+          <button class="chip" data-cat="world">🌍 国际冲突</button>
+          <button class="chip" data-cat="china">🇨🇳 中国相关</button>
+          <button class="chip" data-cat="podcasts">📻 官方新闻播客(MP3)</button>
+        </div>
+        <div class="bar-actions">
+          <button id="btn-play-all-news" class="btn-primary small">▶ 连播本页前 5 条</button>
+          <button id="btn-refresh-news" class="btn-ghost small">↻ 刷新</button>
+        </div>
+      </div>
+      <div id="news-list" class="card-grid">
+        <div class="loading-box">正在拉取今日权威英文新闻（NPR / BBC / VOA）...</div>
+      </div>
+    </section>
+
+    <!-- ==================== TAB 2: MODERN ENGLISH BIBLE ==================== -->
+    <section id="tab-bible" class="tab-panel">
+      <div class="bible-controls card">
+        <div class="control-row">
+          <label class="field">
+            <span>英文译本</span>
+            <select id="bible-translation"></select>
+          </label>
+          <label class="field">
+            <span>书卷 (全 66 卷)</span>
+            <select id="bible-book"></select>
+          </label>
+          <label class="field small-field">
+            <span>章节</span>
+            <select id="bible-chapter"></select>
+          </label>
+        </div>
+        <div class="bible-action-row">
+          <button id="btn-bible-play" class="btn-primary">▶ 朗读本章（自然美音）</button>
+          <button id="btn-bible-bedtime" class="btn-accent">🌙 AI 睡前现代故事版</button>
+          <button id="btn-bible-cache" class="btn-ghost">✈️ 离线缓存本章</button>
+          <label class="toggle-label">
+            <input type="checkbox" id="bible-auto-next" checked />
+            <span>播完自动接下一章</span>
+          </label>
+        </div>
+      </div>
+
+      <div class="sub-heading">✨ 睡前精选经典圣经故事（点一下直接载入）</div>
+      <div id="bible-curated" class="chip-row wrap"></div>
+
+      <div id="bible-reader" class="card reader-card">
+        <div class="reader-header">
+          <div>
+            <h2 id="bible-title">加载中...</h2>
+            <p class="hint-text">提示：点击任意英文单词即可查看中文释义和美音发音</p>
+          </div>
+          <div class="chapter-nav">
+            <button id="btn-bible-prev" class="btn-ghost small">← 上一章</button>
+            <button id="btn-bible-next" class="btn-ghost small">下一章 →</button>
+          </div>
+        </div>
+        <div id="bible-ai-story-box" class="ai-story-box hidden"></div>
+        <div id="bible-verses" class="verses-body">正在加载现代英语圣经...</div>
+      </div>
+    </section>
+
+    <!-- ==================== TAB 3: AUDIOBOOKS, TALKS & CUSTOM TEXT ==================== -->
+    <section id="tab-books" class="tab-panel">
+      <div class="chip-row" id="books-subtabs">
+        <button class="chip active" data-sub="curated">📖 精选名著 & 人物传记</button>
+        <button class="chip" data-sub="search">🔍 搜 LibriVox 全网有声书</button>
+        <button class="chip" data-sub="talks">🎤 TED 演讲 / BBC / VOA / 历史</button>
+        <button class="chip" data-sub="custom">📝 导入自己的英文书/文章</button>
+      </div>
+
+      <!-- Sub-panel: Curated Books -->
+      <div id="books-sub-curated" class="sub-panel active">
+        <p class="hint-banner">所有书目均来自免费公版真人朗读库（LibriVox），支持直接播放与离线下载到手机，开车/坐飞机都能听。</p>
+        <div id="curated-books-grid" class="card-grid"></div>
+      </div>
+
+      <!-- Sub-panel: Search LibriVox -->
+      <div id="books-sub-search" class="sub-panel">
+        <form id="librivox-search-form" class="search-bar">
+          <input type="text" id="librivox-query" placeholder="输入英文书名或作者，如 Monte Cristo, Lincoln, History, Sherlock..." required />
+          <button type="submit" class="btn-primary">搜索免费有声书</button>
+        </form>
+        <div id="librivox-results" class="card-grid">
+          <div class="empty-box">输入英文书名，即可搜索数万本免费真人朗读有声书（小说、历史、人物传记）。</div>
+        </div>
+      </div>
+
+      <!-- Sub-panel: Talks & Learning Podcasts -->
+      <div id="books-sub-talks" class="sub-panel">
+        <div class="chip-row" id="talks-source-chips">
+          <button class="chip active" data-source="ted">🎤 TED Talks Daily</button>
+          <button class="chip" data-source="bbc6min">🎓 BBC 6 Minute English</button>
+          <button class="chip" data-source="voa_stories">📖 VOA 慢速美国故事</button>
+          <button class="chip" data-source="history">🏛️ 罗马史英文播客</button>
+        </div>
+        <div id="talks-list" class="card-grid"></div>
+      </div>
+
+      <!-- Sub-panel: Custom Text / TXT Book Import -->
+      <div id="books-sub-custom" class="sub-panel">
+        <div class="card">
+          <h3>导入任意英文文章或 `.txt` 电子书</h3>
+          <p class="hint-text">粘贴英文文本或选择本地 `.txt` 文件，立刻转成自然美音朗读、同步点词翻译、还能离线保存。</p>
+          <div class="form-stack">
+            <input type="text" id="custom-title" placeholder="标题（例如：My Reading Chapter 1）" />
+            <div class="file-row">
+              <label class="btn-ghost small file-btn">
+                📂 选择本地 .txt 文件
+                <input type="file" id="custom-file" accept=".txt,text/plain" hidden />
+              </label>
+              <span id="custom-file-name" class="hint-text"></span>
+            </div>
+            <textarea id="custom-text" rows="8" placeholder="在此粘贴任意英文内容（新闻、演讲稿、电子书章节...）"></textarea>
+            <div class="bar-actions">
+              <button id="btn-custom-play" class="btn-primary">▶ 立即美音朗读</button>
+              <button id="btn-custom-cache" class="btn-ghost">✈️ 生成并离线缓存</button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Track Drawer for Selected Audiobook -->
+      <div id="book-tracks-modal" class="modal hidden">
+        <div class="modal-card wide">
+          <div class="modal-header">
+            <div>
+              <h3 id="tracks-modal-title">章节列表</h3>
+              <p id="tracks-modal-sub" class="hint-text"></p>
+            </div>
+            <button class="icon-btn" id="close-tracks-modal">✕</button>
+          </div>
+          <div id="tracks-modal-body" class="tracks-list"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== TAB 4: AI SPEAKING COACH & VOICE TRANSLATOR ==================== -->
+    <section id="tab-coach" class="tab-panel">
+      <div id="coach-key-warning" class="warning-banner hidden">
+        <span>🔑 需要填入免费的 Google AI Studio API Key 才能开启实时 AI 口语对话与翻译（不花钱、不用绑卡）。</span>
+        <button id="btn-open-settings-from-coach" class="btn-accent small">去填写（1分钟搞定）</button>
+      </div>
+
+      <div class="coach-layout">
+        <aside class="scenario-sidebar">
+          <div class="sub-heading">选择生活场景</div>
+          <div id="scenario-list" class="scenario-list"></div>
+        </aside>
+
+        <div class="chat-panel card">
+          <div class="chat-header">
+            <div>
+              <h3 id="chat-scenario-title">🩺 看医生与药房拿药</h3>
+              <p id="chat-scenario-sub" class="hint-text">直接按住下方麦克风开口说英文或中文，AI 会用自然美音回复并帮你纠错</p>
+            </div>
+            <div class="bar-actions">
+              <label class="toggle-label small">
+                <input type="checkbox" id="chat-show-zh" checked />
+                <span>显示中文</span>
+              </label>
+              <button id="btn-chat-reset" class="btn-ghost small">新对话</button>
+            </div>
+          </div>
+
+          <div id="chat-context-pill" class="context-pill hidden">
+            <span id="chat-context-label">当前讨论内容</span>
+            <button id="btn-clear-context" class="icon-btn small">✕</button>
+          </div>
+
+          <!-- Useful phrases strip -->
+          <details class="phrases-drawer">
+            <summary>💡 本场景地道高频句（点击直接听发音/填入）</summary>
+            <div id="scenario-phrases" class="phrases-list"></div>
+          </details>
+
+          <!-- Chat History -->
+          <div id="chat-messages" class="chat-messages"></div>
+
+          <!-- Voice & Text Input -->
+          <div class="chat-composer">
+            <button id="btn-mic-record" class="mic-btn" title="点击开始录音，再点一下发送给 AI（支持中英文）">
+              🎙️ <span id="mic-btn-label">点我说话</span>
+            </button>
+            <input type="text" id="chat-input" placeholder="或者直接打字（中文/英文都可以）..." />
+            <button id="btn-chat-send" class="btn-primary">发送</button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== TAB 5: OFFLINE HUB (AIRPORT / CAR / FLIGHT) ==================== -->
+    <section id="tab-offline" class="tab-panel">
+      <div class="section-bar">
+        <div>
+          <h2>✈️ 离线收听包（机场 / 飞机 / 高速无网也能听）</h2>
+          <p class="hint-text">出发前在新闻、圣经或有声书里点「离线缓存」，音频和英文字幕就会存进本机，没网照常播放。</p>
+        </div>
+        <button id="btn-clear-offline" class="btn-ghost small">🗑️ 清空缓存</button>
+      </div>
+      <div id="offline-list" class="card-grid"></div>
+    </section>
+
+  </main>
+
+  <!-- ==================== PERSISTENT BOTTOM AUDIO PLAYER ==================== -->
+  <audio id="global-audio" playsinline preload="metadata"></audio>
+
+  <div id="mini-player" class="mini-player hidden">
+    <div class="mini-progress-bar"><div id="mini-progress-fill" class="mini-progress-fill"></div></div>
+    <div class="mini-player-inner">
+      <div class="mini-info" id="btn-expand-player">
+        <span class="mini-badge" id="player-source-badge">电台</span>
+        <div class="mini-titles">
+          <div id="mini-title" class="mini-title">准备就绪</div>
+          <div id="mini-meta" class="mini-meta">点开查看同步字幕 · 点词查翻译</div>
+        </div>
+      </div>
+      <div class="mini-controls">
+        <span id="sleep-timer-badge" class="timer-pill hidden">🌙 30:00</span>
+        <button id="btn-prev-track" class="icon-btn" title="上一条">⏮</button>
+        <button id="btn-play-pause" class="play-btn" title="播放/暂停">▶</button>
+        <button id="btn-next-track" class="icon-btn" title="下一条">⏭</button>
+        <button id="btn-expand-icon" class="icon-btn" title="展开字幕与定时">▲</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ==================== FULLSCREEN SUBTITLE & BEDTIME PLAYER SHEET ==================== -->
+  <div id="player-sheet" class="player-sheet hidden">
+    <div class="sheet-header">
+      <button id="btn-collapse-player" class="btn-ghost small">▼ 收起</button>
+      <div class="sheet-title-wrap">
+        <span id="sheet-source" class="mini-badge">电台</span>
+        <span id="sheet-sleep-status" class="timer-pill hidden"></span>
+      </div>
+      <button id="btn-ask-ai-current" class="btn-accent small">🗣️ 向 AI 提问这段</button>
+    </div>
+
+    <div class="sheet-body">
+      <h2 id="sheet-title" class="sheet-track-title"></h2>
+      <p class="hint-text">提示：点击下方任意英文单词可立刻查看中文解释和发音</p>
+      <div id="sheet-transcript" class="sheet-transcript"></div>
+
+      <!-- Playback Queue -->
+      <details class="queue-box">
+        <summary>📋 播放队列 (<span id="queue-count">0</span> 条)</summary>
+        <div id="queue-list" class="queue-list"></div>
+      </details>
+    </div>
+
+    <div class="sheet-controls">
+      <div class="seek-row">
+        <span id="time-current">0:00</span>
+        <input type="range" id="seek-slider" min="0" max="100" value="0" step="0.5" />
+        <span id="time-duration">0:00</span>
+      </div>
+      <div class="transport-row">
+        <button id="btn-seek-back" class="icon-btn" title="后退15秒">↺ 15s</button>
+        <button id="sheet-prev" class="icon-btn">⏮</button>
+        <button id="sheet-play-pause" class="play-btn large">▶</button>
+        <button id="sheet-next" class="icon-btn">⏭</button>
+        <button id="btn-seek-fwd" class="icon-btn" title="前进15秒">15s ↻</button>
+      </div>
+      <div class="extra-controls-row">
+        <label class="inline-select">
+          <span>语速</span>
+          <select id="player-speed">
+            <option value="0.75">0.75x 慢速</option>
+            <option value="0.85">0.85x 舒缓</option>
+            <option value="0.95">0.95x 清晰</option>
+            <option value="1" selected>1.0x 原速</option>
+            <option value="1.15">1.15x 较快</option>
+            <option value="1.25">1.25x 快速</option>
+          </select>
+        </label>
+        <label class="inline-select">
+          <span>🌙 睡眠定时</span>
+          <select id="sleep-timer-select">
+            <option value="0">关闭</option>
+            <option value="15">15 分钟后停</option>
+            <option value="30">30 分钟后停</option>
+            <option value="45">45 分钟后停</option>
+            <option value="60">60 分钟后停</option>
+            <option value="-1">播完本条停</option>
+          </select>
+        </label>
+        <button id="btn-cache-current" class="btn-ghost small">✈️ 离线缓存</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ==================== TAP-TO-DEFINE WORD POPUP ==================== -->
+  <div id="word-popup" class="word-popup hidden">
+    <div class="word-popup-header">
+      <div>
+        <strong id="wp-word">word</strong>
+        <span id="wp-phonetic" class="hint-text"></span>
+      </div>
+      <div class="bar-actions">
+        <button id="wp-speak" class="btn-ghost small">🔊 发音</button>
+        <button id="wp-close" class="icon-btn small">✕</button>
+      </div>
+    </div>
+    <div id="wp-zh" class="wp-zh">查询中...</div>
+    <div id="wp-en" class="wp-en"></div>
+    <div id="wp-example" class="wp-example"></div>
+  </div>
+
+  <!-- ==================== SETTINGS MODAL ==================== -->
+  <div id="settings-modal" class="modal hidden">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3>⚙️ 偏好设置与免费 AI 配置</h3>
+        <button class="icon-btn" id="close-settings">✕</button>
+      </div>
+      <div class="form-stack">
+        <label class="field">
+          <span>Google AI Studio 免费 API Key（仅保存在你自己的手机/电脑浏览器里）</span>
+          <input type="password" id="setting-gemini-key" placeholder="AIzaSy..." autocomplete="off" />
+          <small class="hint-text">
+            免费获取步骤：打开 <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener">aistudio.google.com/apikey</a> → 用你的 Google 账号登录 → 点击「Create API key」→ 复制粘贴到这里即可（个人日常使用免费）。
+          </small>
+        </label>
+
+        <label class="field">
+          <span>默认美音播音员（用于新闻、圣经与 AI 回复）</span>
+          <select id="setting-voice"></select>
+        </label>
+
+        <label class="field">
+          <span>默认播放语速</span>
+          <select id="setting-speed">
+            <option value="0.75">0.75x 慢速</option>
+            <option value="0.85">0.85x 舒缓推荐</option>
+            <option value="0.95">0.95x 清晰</option>
+            <option value="1">1.0x 正常美语</option>
+            <option value="1.15">1.15x 较快</option>
+          </select>
+        </label>
+
+        <div class="tip-box">
+          <strong>📱 iPhone 最佳使用技巧：</strong>
+          <ul>
+            <li>在 Safari 打开本网页 → 点底部「分享」图标 → 选「添加到主屏幕」，即可像原生 App 一样全屏使用。</li>
+            <li>支持 <strong>iPhone 锁屏播放、AirPods 耳机、车载蓝牙、蓝牙音箱</strong>，锁屏界面可直接暂停/切下一首。</li>
+            <li>去机场或开车前，给想听的新闻/圣经/章节点一下 <strong>✈️ 离线缓存</strong>，无网照常播放。</li>
+          </ul>
+        </div>
+
+        <button id="btn-save-settings" class="btn-primary">保存设置</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Toast notification -->
+  <div id="toast" class="toast hidden"></div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

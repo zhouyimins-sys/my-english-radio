@@ -1,0 +1,946 @@
+"""My English Radio & Coach — FastAPI backend."""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import html
+import json
+import os
+import re
+import socket
+import time
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlparse
+
+import aiohttp
+import edge_tts
+import feedparser
+import httpx
+from fastapi import FastAPI, Header, HTTPException, Query, Request
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
+
+from content_catalog import (
+    BIBLE_BOOKS,
+    BIBLE_TRANSLATIONS,
+    CHINA_KEYWORDS,
+    CURATED_AUDIOBOOKS,
+    CURATED_BIBLE_STORIES,
+    DAILY_SCENARIOS,
+    NEWS_FEEDS,
+    NEWS_PODCAST_FEEDS,
+    TALK_FEEDS,
+    US_POLITICS_KEYWORDS,
+    VOICES,
+)
+
+BASE_DIR = Path(__file__).resolve().parent
+STATIC_DIR = BASE_DIR / "static"
+CACHE_DIR = Path(os.environ.get("CACHE_DIR", str(BASE_DIR / ".cache")))
+TTS_CACHE_DIR = CACHE_DIR / "tts"
+TTS_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+
+app = FastAPI(title="My English Radio & Coach", version="1.0.0")
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+# Simple in-memory TTL cache for feeds / API lookups
+_MEM_CACHE: dict[str, tuple[float, Any]] = {}
+HTTP_HEADERS = {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) EnglishRadio/1.0"
+}
+
+ALLOWED_PROXY_DOMAINS = (
+    "archive.org",
+    "librivox.org",
+    "npr.org",
+    "podtrac.com",
+    "chrt.fm",
+    "pdst.fm",
+    "bbc.co.uk",
+    "bbci.co.uk",
+    "voanews.com",
+    "acast.com",
+    "ted.com",
+    "tedcdn.com",
+    "libsyn.com",
+    "megaphone.fm",
+    "simplecast.com",
+    "prxu.org",
+    "streamguys1.com",
+    "akamaized.net",
+    "cloudfront.net",
+    "traffic.libsyn.com",
+    "dts.podtrac.com",
+    "open.live.bbc.co.uk",
+    "av.voanews.com",
+    "sphinx.acast.com",
+)
+
+
+def cache_get(key: str) -> Any | None:
+    entry = _MEM_CACHE.get(key)
+    if entry and entry[0] > time.time():
+        return entry[1]
+    return None
+
+
+def cache_set(key: str, value: Any, ttl: int = 900) -> None:
+    _MEM_CACHE[key] = (time.time() + ttl, value)
+
+
+def clean_html(raw: str | None) -> str:
+    if not raw:
+        return ""
+    text = re.sub(r"<script[^>]*>.*?</script>", " ", raw, flags=re.S | re.I)
+    text = re.sub(r"<style[^>]*>.*?</style>", " ", text, flags=re.S | re.I)
+    text = re.sub(r"<[^>]+>", " ", text)
+    text = html.unescape(text)
+    text = re.sub(r"\s+", " ", text).strip()
+    return text
+
+
+def extract_audio_url(entry: Any) -> str | None:
+    for enc in entry.get("enclosures", []) or []:
+        href = enc.get("href") or enc.get("url")
+        typ = (enc.get("type") or "").lower()
+        if href and ("audio" in typ or href.lower().split("?")[0].endswith((".mp3", ".m4a", ".ogg"))):
+            return href
+    for link in entry.get("links", []) or []:
+        href = link.get("href")
+        typ = (link.get("type") or "").lower()
+        if href and ("audio" in typ or href.lower().split("?")[0].endswith(".mp3")):
+            return href
+    return None
+
+
+def _make_async_client(timeout: float = 15.0) -> httpx.AsyncClient:
+    # Prefer IPv4 transport on Windows to avoid IPv6 ConnectError against Cloudflare endpoints
+    transport = httpx.AsyncHTTPTransport(local_address="0.0.0.0", retries=2)
+    return httpx.AsyncClient(
+        headers=HTTP_HEADERS,
+        follow_redirects=True,
+        timeout=timeout,
+        transport=transport,
+    )
+
+
+async def fetch_text(url: str, timeout: float = 15.0) -> str:
+    async with _make_async_client(timeout=timeout) as client:
+        resp = await client.get(url)
+        resp.raise_for_status()
+        return resp.text
+
+
+async def fetch_json(url: str, timeout: float = 15.0, params: dict[str, Any] | None = None) -> Any:
+    async with _make_async_client(timeout=timeout) as client:
+        resp = await client.get(url, params=params)
+        resp.raise_for_status()
+        return resp.json()
+
+
+# ---------------------------------------------------------------------------
+# Basic Metadata & Health
+# ---------------------------------------------------------------------------
+
+@app.get("/api/health")
+async def health() -> dict[str, Any]:
+    return {"status": "ok", "voices": VOICES}
+
+
+@app.get("/api/voices")
+async def get_voices() -> list[dict[str, str]]:
+    return VOICES
+
+
+@app.get("/api/scenarios")
+async def get_scenarios() -> list[dict[str, Any]]:
+    return DAILY_SCENARIOS
+
+
+# ---------------------------------------------------------------------------
+# 1. Daily News (US Politics, World & Conflicts, China, Official Audio Podcasts)
+# ---------------------------------------------------------------------------
+
+async def _fetch_feed(url: str) -> Any:
+    raw = await fetch_text(url, timeout=12.0)
+    return feedparser.parse(raw)
+
+
+@app.get("/api/news")
+async def get_news(category: str = Query("all")) -> dict[str, Any]:
+    cache_key = f"news:{category}"
+    cached = cache_get(cache_key)
+    if cached:
+        return cached
+
+    items: list[dict[str, Any]] = []
+
+    if category == "podcasts":
+        tasks = [_fetch_feed(f["url"]) for f in NEWS_PODCAST_FEEDS]
+        results = await asyncio.gather(*tasks, return_exceptions=True)
+        for feed_meta, parsed in zip(NEWS_PODCAST_FEEDS, results):
+            if isinstance(parsed, Exception):
+                continue
+            for entry in parsed.entries[:6]:
+                audio = extract_audio_url(entry)
+                if not audio:
+                    continue
+                summary = clean_html(entry.get("summary") or entry.get("description") or "")
+                items.append(
+                    {
+                        "id": hashlib.md5(audio.encode()).hexdigest()[:12],
+                        "title": clean_html(entry.get("title", "News Episode")),
+                        "summary": summary[:600],
+                        "text": f"{clean_html(entry.get('title', ''))}. {summary}",
+                        "source": feed_meta["name"],
+                        "category": "podcasts",
+                        "published": entry.get("published", ""),
+                        "link": entry.get("link", ""),
+                        "audio_url": audio,
+                        "is_podcast": True,
+                    }
+                )
+    else:
+        tasks = [_fetch_feed(f["url"]) for f in NEWS_FEEDS]
+        results = await asyncio.gather(*tasks, return_exceptions=True)
+        seen_titles: set[str] = set()
+
+        for feed_meta, parsed in zip(NEWS_FEEDS, results):
+            if isinstance(parsed, Exception):
+                continue
+            for entry in parsed.entries[:12]:
+                title = clean_html(entry.get("title", ""))
+                if not title or title.lower() in seen_titles:
+                    continue
+                seen_titles.add(title.lower())
+                summary = clean_html(entry.get("summary") or entry.get("description") or "")
+                blob = f"{title} {summary}".lower()
+
+                tags: list[str] = [feed_meta["category"]]
+                if any(k in blob for k in CHINA_KEYWORDS):
+                    tags.append("china")
+                if any(k in blob for k in US_POLITICS_KEYWORDS):
+                    tags.append("us")
+
+                if category != "all" and category not in tags:
+                    continue
+
+                speech_text = f"{title}. {summary}" if summary else title
+                items.append(
+                    {
+                        "id": hashlib.md5((title + feed_meta["id"]).encode()).hexdigest()[:12],
+                        "title": title,
+                        "summary": summary[:450],
+                        "text": speech_text,
+                        "source": feed_meta["name"],
+                        "category": "china" if "china" in tags else feed_meta["category"],
+                        "tags": list(dict.fromkeys(tags)),
+                        "published": entry.get("published", ""),
+                        "link": entry.get("link", ""),
+                        "audio_url": None,
+                        "is_podcast": False,
+                    }
+                )
+
+        # Prioritize China-keyword matches when viewing China tab
+        if category == "china":
+            items.sort(
+                key=lambda x: 0 if any(k in (x["title"] + " " + x["summary"]).lower() for k in CHINA_KEYWORDS) else 1
+            )
+
+        items = items[:30]
+
+    payload = {"category": category, "count": len(items), "items": items}
+    cache_set(cache_key, payload, ttl=600)
+    return payload
+
+
+# ---------------------------------------------------------------------------
+# 2. Modern English Bible (Free Use Bible API: bible.helloao.org)
+# ---------------------------------------------------------------------------
+
+@app.get("/api/bible/books")
+async def get_bible_books() -> dict[str, Any]:
+    return {
+        "translations": BIBLE_TRANSLATIONS,
+        "books": BIBLE_BOOKS,
+        "curated": CURATED_BIBLE_STORIES,
+    }
+
+
+def _extract_bible_verses(chapter_json: dict[str, Any]) -> list[dict[str, Any]]:
+    verses: list[dict[str, Any]] = []
+    content = chapter_json.get("chapter", {}).get("content", [])
+    for block in content:
+        btype = block.get("type")
+        if btype == "heading":
+            heading_parts = []
+            for part in block.get("content", []):
+                if isinstance(part, str):
+                    heading_parts.append(part)
+                elif isinstance(part, dict) and part.get("text"):
+                    heading_parts.append(part["text"])
+            heading = " ".join(heading_parts).strip()
+            if heading:
+                verses.append({"number": None, "heading": heading, "text": ""})
+        elif btype == "verse":
+            num = block.get("number")
+            parts: list[str] = []
+            for part in block.get("content", []):
+                if isinstance(part, str):
+                    parts.append(part)
+                elif isinstance(part, dict):
+                    if part.get("text"):
+                        parts.append(part["text"])
+                    elif part.get("lineBreak"):
+                        parts.append(" ")
+            text = re.sub(r"\s+", " ", " ".join(parts)).strip()
+            # Fix spacing before punctuation
+            text = re.sub(r"\s+([,.;:!?\"”’)])", r"\1", text)
+            text = re.sub(r"([“‘(])\s+", r"\1", text)
+            if text:
+                verses.append({"number": num, "heading": None, "text": text})
+    return verses
+
+
+@app.get("/api/bible/chapter")
+async def get_bible_chapter(
+    translation: str = Query("BSB"),
+    book: str = Query("GEN"),
+    chapter: int = Query(1, ge=1, le=150),
+) -> dict[str, Any]:
+    translation = translation.upper()
+    book = book.upper()
+    cache_key = f"bible:{translation}:{book}:{chapter}"
+    cached = cache_get(cache_key)
+    if cached:
+        return cached
+
+    book_meta = next((b for b in BIBLE_BOOKS if b["id"] == book), None)
+    if not book_meta:
+        raise HTTPException(status_code=404, detail="Unknown Bible book code")
+    if chapter > book_meta["chapters"]:
+        raise HTTPException(status_code=400, detail=f"{book_meta['en']} only has {book_meta['chapters']} chapters")
+
+    url = f"https://bible.helloao.org/api/{translation}/{book}/{chapter}.json"
+    try:
+        data = await fetch_json(url, timeout=15.0)
+    except Exception as exc:
+        # Fallback to BSB if alternate translation failed
+        if translation != "BSB":
+            data = await fetch_json(f"https://bible.helloao.org/api/BSB/{book}/{chapter}.json", timeout=15.0)
+            translation = "BSB"
+        else:
+            raise HTTPException(status_code=502, detail=f"Failed to load Bible chapter: {exc}")
+
+    verses = _extract_bible_verses(data)
+    plain_sentences = [v["text"] for v in verses if v.get("text")]
+    full_text = f"{book_meta['en']}, Chapter {chapter}. " + " ".join(plain_sentences)
+
+    payload = {
+        "translation": translation,
+        "book": book_meta,
+        "chapter": chapter,
+        "verses": verses,
+        "full_text": full_text,
+        "next_chapter": chapter + 1 if chapter < book_meta["chapters"] else None,
+        "prev_chapter": chapter - 1 if chapter > 1 else None,
+    }
+    cache_set(cache_key, payload, ttl=3600)
+    return payload
+
+
+# ---------------------------------------------------------------------------
+# 3. Free Audiobooks (LibriVox Official Public API) & Talks/History Podcasts
+# ---------------------------------------------------------------------------
+
+@app.get("/api/audiobooks/curated")
+async def get_curated_audiobooks() -> list[dict[str, Any]]:
+    return CURATED_AUDIOBOOKS
+
+
+@app.get("/api/audiobooks/search")
+async def search_audiobooks(q: str = Query(..., min_length=2)) -> dict[str, Any]:
+    cache_key = f"librivox_search:{q.lower().strip()}"
+    cached = cache_get(cache_key)
+    if cached:
+        return cached
+
+    # LibriVox indexes titles without leading articles ("The ", "A ", "An ")
+    stripped = re.sub(r"^(the|a|an)\s+", "", q.strip(), flags=re.I).strip()
+    candidates = [stripped]
+    if q.strip().lower() != stripped.lower():
+        candidates.append(q.strip())
+    # Also try caret-prefix search if exact match misses
+    candidates.append(f"^{stripped}")
+
+    raw_books: list[dict[str, Any]] = []
+    for cand in candidates:
+        try:
+            data = await fetch_json(
+                "https://librivox.org/api/feed/audiobooks/",
+                timeout=15.0,
+                params={"title": cand, "format": "json", "limit": 15},
+            )
+            found = data.get("books", [])
+            if found:
+                raw_books = found
+                break
+        except Exception:
+            continue
+
+    # Fallback: try author search if title search found nothing
+    if not raw_books:
+        try:
+            data = await fetch_json(
+                "https://librivox.org/api/feed/audiobooks/",
+                timeout=15.0,
+                params={"author": stripped, "format": "json", "limit": 15},
+            )
+            raw_books = data.get("books", [])
+        except Exception:
+            raw_books = []
+
+    books: list[dict[str, Any]] = []
+    for b in raw_books:
+        lang = (b.get("language") or "").lower()
+        if lang and "english" not in lang:
+            continue
+        authors = ", ".join(
+            f"{a.get('first_name', '')} {a.get('last_name', '')}".strip()
+            for a in (b.get("authors") or [])
+        ) or "Unknown"
+        books.append(
+            {
+                "id": str(b.get("id", "")),
+                "title": clean_html(b.get("title", "")),
+                "author": authors,
+                "description": clean_html(b.get("description", ""))[:320],
+                "totaltime": b.get("totaltime", ""),
+                "num_sections": b.get("num_sections", ""),
+                "url_rss": b.get("url_rss", ""),
+                "url_librivox": b.get("url_librivox", ""),
+            }
+        )
+
+    # Prefer books with more complete sections or clearer matches
+    payload = {"query": q, "count": len(books), "books": books}
+    cache_set(cache_key, payload, ttl=1800)
+    return payload
+
+
+@app.get("/api/audiobooks/tracks")
+async def get_audiobook_tracks(rss_url: str = Query(...)) -> dict[str, Any]:
+    parsed_url = urlparse(rss_url)
+    if parsed_url.scheme not in ("http", "https") or "librivox.org" not in (parsed_url.hostname or ""):
+        raise HTTPException(status_code=400, detail="Only LibriVox RSS URLs are allowed")
+
+    cache_key = f"librivox_tracks:{rss_url}"
+    cached = cache_get(cache_key)
+    if cached:
+        return cached
+
+    parsed = await _fetch_feed(rss_url)
+    tracks: list[dict[str, Any]] = []
+    for idx, entry in enumerate(parsed.entries, start=1):
+        audio = extract_audio_url(entry)
+        if not audio:
+            continue
+        tracks.append(
+            {
+                "index": idx,
+                "title": clean_html(entry.get("title", f"Chapter {idx}")),
+                "duration": entry.get("itunes_duration", ""),
+                "audio_url": audio,
+            }
+        )
+
+    payload = {
+        "book_title": clean_html(parsed.feed.get("title", "Audiobook")),
+        "count": len(tracks),
+        "tracks": tracks,
+    }
+    cache_set(cache_key, payload, ttl=3600)
+    return payload
+
+
+@app.get("/api/talks")
+async def get_talks(source: str = Query("ted")) -> dict[str, Any]:
+    if source not in TALK_FEEDS:
+        raise HTTPException(status_code=404, detail="Unknown talks source")
+
+    cache_key = f"talks:{source}"
+    cached = cache_get(cache_key)
+    if cached:
+        return cached
+
+    meta = TALK_FEEDS[source]
+    parsed = None
+    for url in meta["urls"]:
+        try:
+            candidate = await _fetch_feed(url)
+            if candidate.entries:
+                parsed = candidate
+                break
+        except Exception:
+            continue
+
+    items: list[dict[str, Any]] = []
+    if parsed:
+        for entry in parsed.entries[:20]:
+            audio = extract_audio_url(entry)
+            if not audio:
+                continue
+            summary = clean_html(entry.get("summary") or entry.get("description") or "")
+            items.append(
+                {
+                    "id": hashlib.md5(audio.encode()).hexdigest()[:12],
+                    "title": clean_html(entry.get("title", "Episode")),
+                    "summary": summary[:500],
+                    "duration": entry.get("itunes_duration", ""),
+                    "published": entry.get("published", ""),
+                    "audio_url": audio,
+                    "source": meta["name"],
+                }
+            )
+
+    payload = {
+        "source": source,
+        "name": meta["name"],
+        "description": meta["description"],
+        "count": len(items),
+        "items": items,
+    }
+    cache_set(cache_key, payload, ttl=900)
+    return payload
+
+
+# ---------------------------------------------------------------------------
+# 4. Free Neural American English TTS (edge-tts -> MP3 with iOS Range support)
+# ---------------------------------------------------------------------------
+
+class TTSRequest(BaseModel):
+    text: str
+    voice: str = "en-US-AndrewNeural"
+    rate: str = "+0%"
+
+
+async def _generate_tts_file(text: str, voice: str, rate: str) -> Path:
+    clean_text = re.sub(r"\s+", " ", text).strip()
+    if not clean_text:
+        raise HTTPException(status_code=400, detail="Text is empty")
+    # Cap length cleanly so generation stays responsive
+    if len(clean_text) > 12000:
+        clean_text = clean_text[:12000]
+
+    valid_voices = {v["id"] for v in VOICES}
+    if voice not in valid_voices:
+        voice = "en-US-AndrewNeural"
+
+    if not re.match(r"^[+-]\d{1,2}%$", rate):
+        rate = "+0%"
+
+    digest = hashlib.sha256(f"{voice}|{rate}|{clean_text}".encode("utf-8")).hexdigest()[:24]
+    out_path = TTS_CACHE_DIR / f"{digest}.mp3"
+
+    if not out_path.exists() or out_path.stat().st_size == 0:
+        tmp_path = TTS_CACHE_DIR / f"{digest}.tmp.mp3"
+        last_exc: Exception | None = None
+        for attempt in range(3):
+            connector = aiohttp.TCPConnector(family=socket.AF_INET)
+            try:
+                communicate = edge_tts.Communicate(
+                    clean_text,
+                    voice=voice,
+                    rate=rate,
+                    connector=connector,
+                )
+                await communicate.save(str(tmp_path))
+                if tmp_path.exists() and tmp_path.stat().st_size > 0:
+                    tmp_path.replace(out_path)
+                    last_exc = None
+                    break
+            except Exception as exc:
+                last_exc = exc
+                if tmp_path.exists():
+                    tmp_path.unlink(missing_ok=True)
+                await asyncio.sleep(0.5 * (attempt + 1))
+            finally:
+                await connector.close()
+        if last_exc is not None:
+            raise HTTPException(status_code=502, detail=f"TTS generation failed: {last_exc}")
+
+    return out_path
+
+
+@app.post("/api/tts")
+async def create_tts(req: TTSRequest) -> dict[str, str]:
+    path = await _generate_tts_file(req.text, req.voice, req.rate)
+    return {"audio_url": f"/api/tts/file/{path.name}", "filename": path.name}
+
+
+@app.get("/api/tts/file/{filename}")
+async def serve_tts_file(filename: str) -> FileResponse:
+    if not re.match(r"^[a-f0-9]{24}\.mp3$", filename):
+        raise HTTPException(status_code=400, detail="Invalid filename")
+    path = TTS_CACHE_DIR / filename
+    if not path.exists():
+        raise HTTPException(status_code=404, detail="Audio file not found")
+    # FileResponse natively supports HTTP Range requests (206 Partial Content) required by iPhone Safari!
+    return FileResponse(
+        path=path,
+        media_type="audio/mpeg",
+        headers={"Cache-Control": "public, max-age=604800"},
+    )
+
+
+# ---------------------------------------------------------------------------
+# 5. Safe Allowlisted Audio Proxy (Enables iPhone Offline Caching of MP3s)
+# ---------------------------------------------------------------------------
+
+def _is_allowed_audio_url(url: str) -> bool:
+    parsed = urlparse(url)
+    if parsed.scheme not in ("http", "https"):
+        return False
+    host = (parsed.hostname or "").lower()
+    return any(host == d or host.endswith("." + d) for d in ALLOWED_PROXY_DOMAINS)
+
+
+@app.get("/api/proxy-audio")
+async def proxy_audio(request: Request, url: str = Query(...)) -> StreamingResponse:
+    if not _is_allowed_audio_url(url):
+        raise HTTPException(status_code=403, detail="Audio domain is not in allowlist")
+
+    req_headers = dict(HTTP_HEADERS)
+    if "range" in request.headers:
+        req_headers["Range"] = request.headers["range"]
+
+    client = httpx.AsyncClient(headers=req_headers, follow_redirects=True, timeout=30.0)
+    try:
+        upstream = await client.send(client.build_request("GET", url), stream=True)
+    except Exception as exc:
+        await client.aclose()
+        raise HTTPException(status_code=502, detail=f"Upstream audio fetch failed: {exc}")
+
+    if upstream.status_code >= 400:
+        await upstream.aclose()
+        await client.aclose()
+        raise HTTPException(status_code=upstream.status_code, detail="Upstream audio unavailable")
+
+    resp_headers = {
+        "Content-Type": upstream.headers.get("content-type", "audio/mpeg"),
+        "Accept-Ranges": "bytes",
+        "Cache-Control": "public, max-age=86400",
+    }
+    for h in ("content-length", "content-range"):
+        if h in upstream.headers:
+            resp_headers[h.title()] = upstream.headers[h]
+
+    async def stream_gen():
+        try:
+            async for chunk in upstream.aiter_bytes(chunk_size=65536):
+                yield chunk
+        finally:
+            await upstream.aclose()
+            await client.aclose()
+
+    return StreamingResponse(
+        stream_gen(),
+        status_code=upstream.status_code,
+        headers=resp_headers,
+        media_type=resp_headers["Content-Type"],
+    )
+
+
+# ---------------------------------------------------------------------------
+# 6. Free Tap-to-Define Dictionary & EN->ZH Translation
+# ---------------------------------------------------------------------------
+
+@app.get("/api/define")
+async def define_word(
+    word: str = Query(..., min_length=1, max_length=80),
+    context: str = Query(""),
+    x_gemini_key: str | None = Header(default=None),
+) -> dict[str, Any]:
+    clean_word = re.sub(r"[^a-zA-Z0-9' -]", "", word).strip()
+    if not clean_word:
+        raise HTTPException(status_code=400, detail="Invalid word")
+
+    cache_key = f"define:{clean_word.lower()}:{bool(x_gemini_key)}"
+    cached = cache_get(cache_key)
+    if cached and not context:
+        return cached
+
+    phonetic = ""
+    en_def = ""
+    example = ""
+    zh_meaning = ""
+
+    # Free English dictionary + free EN->ZH translation in parallel
+    async def lookup_dict() -> None:
+        nonlocal phonetic, en_def, example
+        try:
+            data = await fetch_json(
+                f"https://api.dictionaryapi.dev/api/v2/entries/en/{clean_word.lower()}",
+                timeout=6.0,
+            )
+            if isinstance(data, list) and data:
+                entry = data[0]
+                phonetic = entry.get("phonetic") or ""
+                if not phonetic:
+                    for p in entry.get("phonetics") or []:
+                        if p.get("text"):
+                            phonetic = p["text"]
+                            break
+                for m in entry.get("meanings") or []:
+                    defs = m.get("definitions") or []
+                    if defs:
+                        pos = m.get("partOfSpeech", "")
+                        en_def = f"({pos}) {defs[0].get('definition', '')}".strip()
+                        example = defs[0].get("example", "")
+                        break
+        except Exception:
+            pass
+
+    async def lookup_zh() -> None:
+        nonlocal zh_meaning
+        try:
+            params = httpx.QueryParams({"q": clean_word, "langpair": "en|zh-CN"})
+            data = await fetch_json(f"https://api.mymemory.translated.net/get?{params}", timeout=6.0)
+            zh_meaning = (data.get("responseData") or {}).get("translatedText", "")
+        except Exception:
+            pass
+
+    await asyncio.gather(lookup_dict(), lookup_zh())
+
+    # If user provided free Gemini API key and context, enrich with natural Chinese explanation
+    if x_gemini_key and (context or not zh_meaning):
+        try:
+            prompt = (
+                f"Give a very brief Chinese meaning (max 25 Chinese chars) and 1 simple American English example "
+                f"for the word/phrase '{clean_word}'"
+                + (f" in the context: '{context[:220]}'" if context else "")
+                + '. Return JSON only: {"zh": "...", "example": "..."}'
+            )
+            raw = await _call_gemini(x_gemini_key, [{"role": "user", "parts": [{"text": prompt}]}], json_mode=True)
+            parsed = json.loads(raw)
+            if parsed.get("zh"):
+                zh_meaning = parsed["zh"]
+            if parsed.get("example") and not example:
+                example = parsed["example"]
+        except Exception:
+            pass
+
+    result = {
+        "word": clean_word,
+        "phonetic": phonetic,
+        "zh": zh_meaning or "暂无中文释义",
+        "en_def": en_def,
+        "example": example,
+    }
+    if not context:
+        cache_set(cache_key, result, ttl=86400)
+    return result
+
+
+# ---------------------------------------------------------------------------
+# 7. Free Google AI Studio (Gemini) Integration: Chat, Voice Audio, Bedtime Rewrite
+# ---------------------------------------------------------------------------
+
+GEMINI_MODELS = [
+    "gemini-2.5-flash",
+    "gemini-2.0-flash",
+]
+
+
+async def _call_gemini(
+    api_key: str,
+    contents: list[dict[str, Any]],
+    system_instruction: str | None = None,
+    json_mode: bool = False,
+) -> str:
+    if not api_key or len(api_key.strip()) < 10:
+        raise HTTPException(status_code=401, detail="请先在右上角「设置」里填入免费的 Google AI Studio API Key")
+
+    body: dict[str, Any] = {"contents": contents}
+    if system_instruction:
+        body["systemInstruction"] = {"parts": [{"text": system_instruction}]}
+    if json_mode:
+        body["generationConfig"] = {"responseMimeType": "application/json"}
+
+    last_err = ""
+    async with httpx.AsyncClient(timeout=35.0) as client:
+        for model in GEMINI_MODELS:
+            url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key.strip()}"
+            resp = await client.post(url, json=body)
+            if resp.status_code == 200:
+                data = resp.json()
+                candidates = data.get("candidates") or []
+                if candidates:
+                    parts = (candidates[0].get("content") or {}).get("parts") or []
+                    text = "".join(p.get("text", "") for p in parts).strip()
+                    if text:
+                        return text
+            last_err = f"{model}: HTTP {resp.status_code} - {resp.text[:250]}"
+            if resp.status_code in (400, 401, 403):
+                break
+
+    raise HTTPException(status_code=502, detail=f"Gemini 调用失败，请检查 API Key 是否有效。详情：{last_err}")
+
+
+class ChatRequest(BaseModel):
+    scenario_id: str = "smalltalk"
+    message: str = ""
+    audio_base64: str | None = None
+    audio_mime: str | None = None
+    history: list[dict[str, str]] = []
+    context_text: str | None = None
+    voice: str = "en-US-AvaNeural"
+
+
+@app.post("/api/ai/chat")
+async def ai_chat(
+    req: ChatRequest,
+    x_gemini_key: str | None = Header(default=None),
+) -> dict[str, Any]:
+    scenario = next((s for s in DAILY_SCENARIOS if s["id"] == req.scenario_id), DAILY_SCENARIOS[0])
+
+    sys_prompt = (
+        f"{scenario['system']}\n"
+        "You are helping a Chinese speaker living in the US improve everyday American English listening and speaking.\n"
+        "The user may speak or write in English, Chinese, or a mix of both.\n"
+        "Always respond strictly in JSON with these 4 string keys:\n"
+        '- "user_transcript": exact transcription of what the user said (or the user text message)\n'
+        '- "reply_en": your natural, warm American English reply (2-4 concise spoken sentences, easy to listen to)\n'
+        '- "reply_zh": natural Chinese translation of reply_en\n'
+        '- "coaching": short friendly tip in Chinese (1-2 sentences: gently polish any English grammar/phrasing mistake, or teach 1 useful American phrase from this turn)\n'
+    )
+    if req.context_text:
+        sys_prompt += f"\nCurrent listening material context the user is asking about:\n{req.context_text[:2500]}"
+
+    contents: list[dict[str, Any]] = []
+    for turn in req.history[-8:]:
+        role = "user" if turn.get("role") == "user" else "model"
+        txt = turn.get("text", "").strip()
+        if txt:
+            contents.append({"role": role, "parts": [{"text": txt}]})
+
+    user_parts: list[dict[str, Any]] = []
+    if req.audio_base64:
+        mime = req.audio_mime or "audio/webm"
+        # Strip codec suffix like "audio/webm;codecs=opus" -> "audio/webm"
+        mime = mime.split(";")[0].strip()
+        user_parts.append({"inlineData": {"mimeType": mime, "data": req.audio_base64}})
+        user_parts.append(
+            {
+                "text": req.message
+                or "Listen carefully to my voice message (may be English or Chinese), transcribe it in user_transcript, and reply in JSON."
+            }
+        )
+    else:
+        if not req.message.strip():
+            raise HTTPException(status_code=400, detail="Message or audio is required")
+        user_parts.append({"text": req.message.strip()})
+
+    contents.append({"role": "user", "parts": user_parts})
+
+    raw = await _call_gemini(x_gemini_key or "", contents, system_instruction=sys_prompt, json_mode=True)
+    try:
+        parsed = json.loads(raw)
+    except Exception:
+        parsed = {
+            "user_transcript": req.message or "(语音消息)",
+            "reply_en": raw,
+            "reply_zh": "",
+            "coaching": "",
+        }
+
+    reply_en = parsed.get("reply_en", "").strip()
+    audio_url = None
+    if reply_en:
+        try:
+            tts_path = await _generate_tts_file(reply_en, req.voice, "-5%")
+            audio_url = f"/api/tts/file/{tts_path.name}"
+        except Exception:
+            audio_url = None
+
+    return {
+        "user_transcript": parsed.get("user_transcript") or req.message or "(语音消息)",
+        "reply_en": reply_en,
+        "reply_zh": parsed.get("reply_zh", ""),
+        "coaching": parsed.get("coaching", ""),
+        "audio_url": audio_url,
+    }
+
+
+class RewriteRequest(BaseModel):
+    title: str
+    text: str
+    mode: str = "bedtime_story"  # bedtime_story | easy_news
+    voice: str = "en-US-EmmaNeural"
+
+
+@app.post("/api/ai/rewrite")
+async def ai_rewrite(
+    req: RewriteRequest,
+    x_gemini_key: str | None = Header(default=None),
+) -> dict[str, Any]:
+    if req.mode == "bedtime_story":
+        instruction = (
+            "Retell the following Bible passage or story as a calm, warm, easy-to-follow modern American English bedtime story "
+            "(about 250-380 words, clear B1/B2 vocabulary, gentle narrative flow suitable for falling asleep). "
+            'Return strict JSON: {"story_en": "...", "summary_zh": "100字以内中文导读", "key_words": [{"en": "...", "zh": "..."}]}'
+        )
+    else:
+        instruction = (
+            "Rewrite the following news item into a clear, engaging 1-minute spoken American English radio briefing "
+            "(about 150-220 words, natural everyday phrasing for an English learner living in the US). "
+            'Return strict JSON: {"story_en": "...", "summary_zh": "80字以内中文要点总结", "key_words": [{"en": "...", "zh": "..."}]}'
+        )
+
+    contents = [{"role": "user", "parts": [{"text": f"Title: {req.title}\n\nContent:\n{req.text[:5000]}"}]}]
+    raw = await _call_gemini(x_gemini_key or "", contents, system_instruction=instruction, json_mode=True)
+    parsed = json.loads(raw)
+    story_en = parsed.get("story_en", "").strip()
+    tts_path = await _generate_tts_file(story_en, req.voice, "-8%")
+    return {
+        "story_en": story_en,
+        "summary_zh": parsed.get("summary_zh", ""),
+        "key_words": parsed.get("key_words", []),
+        "audio_url": f"/api/tts/file/{tts_path.name}",
+    }
+
+
+# ---------------------------------------------------------------------------
+# Static Frontend & PWA Routes
+# ---------------------------------------------------------------------------
+
+@app.get("/")
+async def index() -> FileResponse:
+    return FileResponse(STATIC_DIR / "index.html")
+
+
+@app.get("/manifest.json")
+async def manifest() -> FileResponse:
+    return FileResponse(STATIC_DIR / "manifest.json", media_type="application/manifest+json")
+
+
+@app.get("/sw.js")
+async def service_worker() -> FileResponse:
+    return FileResponse(
+        STATIC_DIR / "sw.js",
+        media_type="application/javascript",
+        headers={"Cache-Control": "no-cache"},
+    )
+
+
+app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")

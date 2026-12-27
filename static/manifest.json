@@ -1,0 +1,17 @@
+{
+  "name": "My English Radio · 个人英文电台与口语助手",
+  "short_name": "英文电台",
+  "description": "现代英语圣经、每日英文新闻、免费真人有声书、美国生活口语AI伴侣",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#0d111a",
+  "theme_color": "#0d111a",
+  "icons": [
+    {
+      "src": "/static/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}
