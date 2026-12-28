@@ -783,9 +783,18 @@ async function generateAiSubtitlesForTrack(track, silent = false) {
       track.text = res.text || track.text;
       // Only repaint if this track is still the current playing track
       if (state.queue[state.queueIndex] === track) {
+        if (res.truncated && res.segments.length) {
+          const lastStart = res.segments[res.segments.length - 1].start || 0;
+          res.segments.push({
+            start: lastStart + 15,
+            text: "[提示：本期原声播客较长，以上为前 ~10 分钟的 AI 同步英文字幕，后续音频将继续正常播放。]",
+          });
+        }
         renderSyncedSubtitles(track);
+        state.activeSubIndex = -1;
+        syncActiveSubtitle(audioEl.currentTime || 0, audioEl.duration || 0);
         statusEl.textContent = res.truncated
-          ? "✅ 已自动生成同步英文字幕（前 ~10 分钟），点时间戳可回听，点单词可查双语词典"
+          ? "✅ 已生成前 ~10 分钟同步英文字幕（长播客后半段继续纯听），点时间戳可回听"
           : "✅ 已自动生成完整同步英文字幕，点时间戳可回听，点单词可查双语词典";
       }
     } else {
@@ -847,6 +856,14 @@ async function autoLoadSubtitlesIfNeeded(track, reqId) {
         });
         if (reqId !== state.playRequestId) return;
         if (res.aligned && res.segments && res.segments.length && state.queue[state.queueIndex] === track) {
+          const dur = audioEl.duration || 0;
+          const lastStart = res.segments[res.segments.length - 1].start || 0;
+          // Guard: reject any partial/compressed alignment whose final timestamp falls far short of real duration
+          if (dur > 30 && lastStart < dur * 0.65) {
+            statusEl.textContent = "🎙️ 真人专业朗读中：浅蓝色块同步标出当前段落（可点「延后2s / 提前2s」微调）";
+            statusEl.classList.remove("hidden");
+            return;
+          }
           track.segments = res.segments;
           renderSyncedSubtitles(track);
           state.activeSubIndex = -1;
@@ -983,12 +1000,23 @@ async function playCurrentTrack() {
     document.getElementById("mini-meta").textContent = `${track.source || "个人英文电台"} · 点击展开全屏字幕`;
     updateMediaSession(track);
     syncPlayButtons(true);
+    state.activeSubIndex = -1;
+    syncActiveSubtitle(audioEl.currentTime || 0, audioEl.duration || 0);
     autoLoadSubtitlesIfNeeded(track, reqId);
     // Silently pre-fetch next page in background so switching pages has ZERO wait!
     prefetchNextQueueTrack();
   } catch (err) {
     if (reqId !== state.playRequestId || err?.name === "AbortError") return;
     console.error(err);
+    // In a multi-track Bedtime/News queue, auto-skip cleanly if one track transiently fails instead of freezing!
+    if (state.queueIndex + 1 < state.queue.length) {
+      showToast(`当前条目加载异常，自动切到下一条...`, 2500);
+      state.queueIndex += 1;
+      setTimeout(() => {
+        if (reqId === state.playRequestId) playCurrentTrack();
+      }, 600);
+      return;
+    }
     document.getElementById("mini-meta").textContent = "请再点一下播放键开始";
     showToast(`切换提示：${err.message}`, 3200);
     syncPlayButtons(false);
@@ -1055,14 +1083,43 @@ function renderQueueList() {
   });
 }
 
+let syncHeartbeatId = null;
+
+function startSyncHeartbeat() {
+  clearInterval(syncHeartbeatId);
+  syncHeartbeatId = setInterval(() => {
+    if (!audioEl.paused) {
+      syncActiveSubtitle(audioEl.currentTime || 0, audioEl.duration || 0);
+    }
+  }, 250);
+}
+
+function stopSyncHeartbeat() {
+  clearInterval(syncHeartbeatId);
+  syncHeartbeatId = null;
+}
+
+audioEl.addEventListener("loadedmetadata", () => {
+  state.activeSubIndex = -1;
+  syncActiveSubtitle(audioEl.currentTime || 0, audioEl.duration || 0);
+});
+
+audioEl.addEventListener("playing", () => {
+  syncPlayButtons(true);
+  startSyncHeartbeat();
+  syncActiveSubtitle(audioEl.currentTime || 0, audioEl.duration || 0);
+});
+
 audioEl.addEventListener("play", () => {
   syncPlayButtons(true);
+  startSyncHeartbeat();
   if (state.settings.keepScreenOn || state.wakeLockManual) {
     requestWakeLock(true);
   }
 });
 audioEl.addEventListener("pause", () => {
   syncPlayButtons(false);
+  stopSyncHeartbeat();
   if (!state.wakeLockManual) {
     releaseWakeLock();
   }
@@ -2635,21 +2692,20 @@ async function toggleMicRecording() {
 // ==================== One-Tap Bedtime Auto-Radio ====================
 
 async function startBedtimeRadio(minutes = 30) {
-  showToast(`🌙 正在为你编排今晚睡前电台（新闻 + 现代圣经 + ${minutes}分钟定时 + 入睡检测）...`);
+  showToast(`🌙 正在为你编排今晚睡前电台（今日精选新闻 + 现代圣经 + ${minutes}分钟定时 + 入睡检测）...`);
   const queue = [];
 
   try {
-    if (!state.newsItems.length) {
-      const newsData = await apiGet("/api/news?category=all");
-      state.newsItems = newsData.items || [];
-    }
-    state.newsItems.slice(0, 3).forEach((n) => queue.push(newsToTrack(n)));
+    // Always fetch short readable text news (category=all) so Bedtime Radio NEVER accidentally pulls a 30-min untimed podcast!
+    const newsData = await apiGet("/api/news?category=all");
+    const articleNews = (newsData.items || []).filter((n) => !n.is_podcast);
+    articleNews.slice(0, 3).forEach((n) => queue.push(newsToTrack(n)));
 
     if (!state.currentBibleData) {
       await loadBibleChapter(state.bibleState.translation, state.bibleState.book, state.bibleState.chapter);
     }
     if (state.currentBibleData) {
-      queue.push(bibleDataToTrack(state.currentBibleData));
+      queue.push(...bibleDataToTracks(state.currentBibleData));
     }
 
     if (!queue.length) {

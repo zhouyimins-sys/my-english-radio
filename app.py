@@ -1469,9 +1469,10 @@ async def ai_align_audio_blocks(
     if cached:
         return cached
 
-    max_bytes = 8_500_000
+    max_bytes = 12_000_000
     chunks: list[bytes] = []
     total = 0
+    truncated = False
     mime = "audio/mpeg"
     try:
         async with _make_async_client(timeout=25.0) as client:
@@ -1484,9 +1485,14 @@ async def ai_align_audio_blocks(
                     chunks.append(chunk)
                     total += len(chunk)
                     if total >= max_bytes:
+                        truncated = True
                         break
     except Exception as exc:
         raise HTTPException(status_code=502, detail=f"拉取音频失败：{exc}")
+
+    # Never return broken partial alignment for truncated audio; let client keep smooth full-track sync
+    if truncated:
+        return {"aligned": False, "reason": "audio_too_large_for_alignment", "segments": []}
 
     audio_bytes = b"".join(chunks)
     if len(audio_bytes) < 1000:
@@ -1525,16 +1531,23 @@ async def ai_align_audio_blocks(
     if not isinstance(starts, list) or len(starts) != len(req.blocks):
         raise HTTPException(status_code=502, detail=f"对齐段数不匹配：预期 {len(req.blocks)}，实际 {len(starts) if isinstance(starts, list) else 0}")
 
-    # Clean and ensure strictly non-decreasing timestamps
+    # Clean and ensure strictly non-decreasing timestamps + sanity check against stalled/flat tails
     clean_starts: list[float] = []
     prev = 0.0
-    for val in starts:
+    stalled = 0
+    for idx_val, val in enumerate(starts):
         try:
             t = max(prev, round(float(val), 2))
         except Exception:
             t = prev
+        if idx_val > 0 and t <= prev + 0.05:
+            stalled += 1
         clean_starts.append(t)
         prev = t
+
+    # Reject hallucinated/flattened alignments where too many verses collapsed to the same timestamp
+    if len(clean_starts) >= 4 and (stalled > len(clean_starts) * 0.25 or clean_starts[-1] < 10.0):
+        return {"aligned": False, "reason": "timestamps_stalled", "segments": []}
 
     segments: list[dict[str, Any]] = []
     for i, text in enumerate(req.blocks):
@@ -1542,7 +1555,7 @@ async def ai_align_audio_blocks(
         en = clean_starts[i + 1] if i + 1 < len(clean_starts) else round(st + 12.0, 2)
         segments.append({"start": st, "end": en, "text": text})
 
-    payload = {"aligned": True, "count": len(segments), "segments": segments}
+    payload = {"aligned": True, "count": len(segments), "max_start": clean_starts[-1], "segments": segments}
     cache_set(cache_key, payload, ttl=7200)
     return payload
 
@@ -1569,9 +1582,9 @@ KNOWN_GUTENBERG_IDS: dict[str, tuple[int, str]] = {
 
 def _split_gutenberg_chapters(raw_txt: str) -> list[str]:
     """Split a Project Gutenberg book into REAL chapters, skipping Table of Contents & front matter."""
-    # Try explicit CHAPTER / BOOK / PART headers first
+    # Try explicit CHAPTER / BOOK / PART / ADVENTURE headers first
     parts = re.split(
-        r"\n(?=\s*(?:CHAPTER|Chapter|BOOK|PART)\s+[IVXLCDM0-9]+(?:[\.\s:\-—]|$))",
+        r"\n(?=\s*(?:CHAPTER|Chapter|BOOK|PART|ADVENTURE|Adventure)\s+[IVXLCDM0-9]+(?:[\.\s:\-—]|$))",
         raw_txt,
     )
     real_chapters = [p.strip() for p in parts if len(p.strip()) >= 1200]
