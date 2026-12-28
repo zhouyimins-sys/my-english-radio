@@ -12,6 +12,7 @@ const state = {
     keepScreenOn: localStorage.getItem("er_keep_screen_on") !== "false",
     continuousMicGuard: localStorage.getItem("er_continuous_mic_guard") === "true",
     bibleNarrator: localStorage.getItem("er_bible_narrator") || "souer",
+    volume: parseFloat(localStorage.getItem("er_volume") || "0.85"),
   },
   voices: [],
   newsCategory: "all",
@@ -60,6 +61,9 @@ const state = {
   serverHasGeminiKey: false,
   playRequestId: 0,
   syncOffsetSec: 0,
+  handsFreeOn: false,
+  handsFreeRec: null,
+  wakeWordArmedUntil: 0,
 };
 
 const audioEl = document.getElementById("global-audio");
@@ -305,19 +309,49 @@ async function sendDirectorCommand({ message = "", audioBase64 = null, audioMime
   }
 }
 
+function setAppVolume(level, announce = true) {
+  const clamped = Math.min(1, Math.max(0, Number(level)));
+  state.settings.volume = clamped;
+  localStorage.setItem("er_volume", String(clamped));
+  const before = audioEl.volume;
+  audioEl.volume = clamped;
+  const pct = Math.round(clamped * 100);
+  const slider = document.getElementById("player-volume");
+  const pctEl = document.getElementById("volume-pct");
+  if (slider) slider.value = String(pct);
+  if (pctEl) pctEl.textContent = `${pct}%`;
+
+  if (announce) {
+    // Detect iOS Safari read-only volume lock honestly so user knows why iPhone side buttons/Siri control hardware volume
+    const isIOS = /iPad|iPhone|iPod/.test(navigator.userAgent);
+    if (isIOS && Math.abs(audioEl.volume - clamped) > 0.05 && before === 1) {
+      showToast(`🔊 网页目标音量 ${pct}%（注：苹果 iOS 禁止网页改手机硬件音量，请用侧边键或叫「嘿 Siri 声音小点」）`, 4500);
+    } else {
+      showToast(pct === 0 ? "🔇 已静音" : `🔊 音量已调至 ${pct}%`);
+    }
+  }
+}
+
 async function executeDirectorAction(res) {
   const action = res.action;
   const p = res.params || {};
 
-  if (action === "pause") {
+  if (action === "volume_down") {
+    const step = parseFloat(p.step || 0.2);
+    setAppVolume((state.settings.volume ?? 0.85) - step, true);
+  } else if (action === "volume_up") {
+    const step = parseFloat(p.step || 0.2);
+    setAppVolume((state.settings.volume ?? 0.85) + step, true);
+  } else if (action === "set_volume") {
+    setAppVolume(parseFloat(p.level ?? 0.5), true);
+  } else if (action === "pause") {
     audioEl.pause();
     showToast("⏸ 已暂停播放");
   } else if (action === "resume") {
     if (audioEl.src) audioEl.play().catch(() => {});
     else showToast("当前没有正在播放的节目，请先点播一个频道");
   } else if (action === "stop") {
-    audioEl.pause();
-    audioEl.currentTime = 0;
+    stopAudioImmediately();
     setSleepTimer(0);
     document.getElementById("sleep-timer-select").value = "0";
     showToast("⏹ 已关闭播放");
@@ -332,8 +366,17 @@ async function executeDirectorAction(res) {
     document.getElementById("player-speed").value = String(spd);
     showToast(`语速已调整为 ${spd}x`);
   } else if (action === "set_timer") {
-    const mins = parseInt(p.minutes ?? 30, 10);
-    document.getElementById("sleep-timer-select").value = String(mins);
+    const mins = parseInt(p.minutes ?? 15, 10);
+    const sel = document.getElementById("sleep-timer-select");
+    if (sel) {
+      if (![...sel.options].some((o) => o.value === String(mins))) {
+        const opt = document.createElement("option");
+        opt.value = String(mins);
+        opt.textContent = `${mins} 分钟后停`;
+        sel.appendChild(opt);
+      }
+      sel.value = String(mins);
+    }
     setSleepTimer(mins);
   } else if (action === "start_bedtime") {
     await startBedtimeRadio(parseInt(p.minutes || 30, 10));
@@ -369,10 +412,17 @@ async function executeDirectorAction(res) {
       }
     }
   } else if (action === "play_book") {
-    const q = p.query || "Count of Monte Cristo";
+    const q = p.query || "Great Gatsby";
+    const ch = Math.max(1, parseInt(p.chapter || 1, 10));
     switchTab("novels");
-    showToast(`📚 正在为你查找并加载《${q}》...`);
+    showToast(`📚 正在为你加载《${q}》第 ${ch} 章...`);
+    // Try precision millisecond-synced Gutenberg chapter first, fallback to LibriVox human tracks
     try {
+      const tocCheck = await apiGet(`/api/books/toc?title=${encodeURIComponent(q)}`);
+      if (tocCheck.found && tocCheck.total_chapters > 0) {
+        await playPrecisionSyncedNovelChapter(q, tocCheck.book_title || q, Math.min(ch, tocCheck.total_chapters));
+        return;
+      }
       const searchRes = await apiGet(`/api/audiobooks/search?q=${encodeURIComponent(q)}`);
       if (searchRes.books && searchRes.books.length) {
         const best = searchRes.books.find((x) => x.url_rss) || searchRes.books[0];
@@ -389,14 +439,14 @@ async function executeDirectorAction(res) {
             bookTitle: best.title,
             chapterIndex: t.index,
           }));
-          await playQueue(queueTracks, 0);
-          showToast(`🎧 开始播放：${best.title}（共 ${tracksRes.tracks.length} 节）`);
+          await playQueue(queueTracks, Math.min(ch - 1, queueTracks.length - 1));
+          showToast(`🎧 开始播放：${best.title} 第 ${ch} 节`);
         }
       } else {
-        showToast(`未在免费库中找到 "${q}"，已打开搜索页供你筛选`);
+        showToast(`未在免费库中找到 "${q}"，已打开小说页供你筛选`);
       }
     } catch (err) {
-      showToast(`加载有声书失败：${err.message}`, 3500);
+      showToast(`加载小说失败：${err.message}`, 3500);
     }
   } else if (action === "play_talks") {
     const src = p.source || "college_bound";
@@ -561,6 +611,229 @@ async function startSmartVoiceRecorder({ btn, labelEl, idleLabel, onAudioReady }
   return { stop: stopRecordingCleanly };
 }
 
+// ==================== Always-On Hands-Free Wake-Word Voice Assistant ====================
+
+const WAKE_WORD_REGEX = /(?:你好\s*电台|电台|小英|小爱|语音助手|助手|hey\s*radio|ok\s*radio|radio)/i;
+
+function parseCnMinutes(str) {
+  const m = str.match(/(\d+)/);
+  if (m) return parseInt(m[1], 10);
+  const map = { 零: 0, 一: 1, 二: 2, 两: 2, 三: 3, 四: 4, 五: 5, 六: 6, 七: 7, 八: 8, 九: 9 };
+  const m2 = str.match(/([一二两三四五六七八九]?十[一二三四五六七八九]?|[一二两三四五六七八九])/);
+  if (!m2) return 0;
+  const t = m2[1];
+  if (t === "十") return 10;
+  if (t.includes("十")) {
+    const [l, r] = t.split("十");
+    return (l ? map[l] || 1 : 1) * 10 + (r ? map[r] || 0 : 0);
+  }
+  return map[t] || 0;
+}
+
+function parseExplicitVolumePct(str) {
+  if (/一半|50%|百分之五十/.test(str)) return 50;
+  if (/最大|满格|100%|百分之百/.test(str)) return 100;
+  const m1 = str.match(/(\d{1,3})\s*%/);
+  if (m1) return Math.min(100, Math.max(0, parseInt(m1[1], 10)));
+  const m2 = str.match(/(?:调到|调至|设为|放到|开到|百分之)\s*(\d{1,3}|[一二两三四五六七八九]?十[一二三四五六七八九]?|[一二两三四五六七八九])/);
+  if (m2) {
+    const val = parseCnMinutes(m2[1]);
+    if (val >= 0 && val <= 100) return val;
+  }
+  return -1;
+}
+
+function tryInstantLocalControl(cmd) {
+  const low = cmd.toLowerCase();
+  if (/静音|mute/.test(low)) return { action: "set_volume", params: { level: 0 }, reply_zh: "已静音" };
+  if (/音量|声音|声|小声|轻点|大声|响点|volume|quieter|louder/.test(low)) {
+    const pct = parseExplicitVolumePct(low);
+    if (pct >= 0 && pct <= 100) {
+      return { action: "set_volume", params: { level: pct / 100 }, reply_zh: `音量已调到 ${pct}%` };
+    }
+    if (/小|低|轻|减|降|quieter|down|lower/.test(low)) {
+      return { action: "volume_down", params: { step: 0.2 }, reply_zh: "音量已调小" };
+    }
+    if (/大|高|响|加|升|louder|up|higher/.test(low)) {
+      return { action: "volume_up", params: { step: 0.2 }, reply_zh: "音量已调大" };
+    }
+  }
+  if (/(分钟|定时|timer).*(关|停|睡)?|关机/.test(low) && parseCnMinutes(low) > 0) {
+    const mins = parseCnMinutes(low);
+    return { action: "set_timer", params: { minutes: mins }, reply_zh: `已设 ${mins} 分钟后柔和淡出关机` };
+  }
+  if (/^(暂停|停一下|停|pause)$/.test(low) || /暂停播放/.test(low)) {
+    return { action: "pause", params: {}, reply_zh: "已暂停" };
+  }
+  if (/^(关闭|停止|关机|关掉|stop)$/.test(low) || /关闭播放|停止播放/.test(low)) {
+    return { action: "stop", params: {}, reply_zh: "已关闭播放" };
+  }
+  if (/^(继续|播放|继续播放|resume|play)$/.test(low)) {
+    return { action: "resume", params: {}, reply_zh: "继续播放" };
+  }
+  if (/^(下一条|下一首|下一章|下一个|next)$/.test(low)) {
+    return { action: "next", params: {}, reply_zh: "已切下一条" };
+  }
+  if (/^(上一条|上一首|上一章|上一个|prev)$/.test(low)) {
+    return { action: "prev", params: {}, reply_zh: "已回上一条" };
+  }
+  if (/慢一点|慢点|放慢|slower/.test(low)) {
+    return { action: "set_speed", params: { speed: Math.max(0.75, +(state.settings.speed - 0.1).toFixed(2)) }, reply_zh: "已放慢语速" };
+  }
+  if (/快一点|快点|加快|faster/.test(low)) {
+    return { action: "set_speed", params: { speed: Math.min(1.25, +(state.settings.speed + 0.1).toFixed(2)) }, reply_zh: "已加快语速" };
+  }
+  return null;
+}
+
+async function handleHandsFreeTranscript(rawText) {
+  const text = (rawText || "").trim();
+  if (!text) return;
+
+  const statusEl = document.getElementById("handsfree-status-text");
+  const isArmed = Date.now() < state.wakeWordArmedUntil;
+  const wakeMatch = text.match(WAKE_WORD_REGEX);
+
+  // Strict wake-word gate: ignore family conversation & background audio unless wake word was spoken!
+  if (!wakeMatch && !isArmed) {
+    return;
+  }
+
+  let commandText = text;
+  if (wakeMatch) {
+    // Strip everything up to and including the wake word
+    const cutIdx = wakeMatch.index + wakeMatch[0].length;
+    commandText = text.slice(cutIdx).replace(/^[\s,，。、：:！!？?]+/, "").trim();
+  }
+
+  // If user only said "电台" / "小英" without a command yet, arm for 7 seconds and duck volume!
+  if (!commandText || commandText.length < 1) {
+    state.wakeWordArmedUntil = Date.now() + 7000;
+    if (!audioEl.paused) audioEl.volume = Math.min(audioEl.volume, 0.25);
+    if (statusEl) statusEl.textContent = "👂 我在听！请直接说出指令（7 秒内无需再叫唤醒词）...";
+    showToast("👂 我在听！请直接说出指令", 2500);
+    setTimeout(() => {
+      if (Date.now() >= state.wakeWordArmedUntil && !state.sleepGuardPromptOpen) {
+        audioEl.volume = state.settings.volume ?? 0.85;
+        if (statusEl && state.handsFreeOn) {
+          statusEl.textContent = "🟢 免提待命中：叫「电台」或「小英」+指令（如“电台，音量小点 / 切到路加福音第三章 / 五分钟后关机 / 暂停”），普通聊天不误触发";
+        }
+      }
+    }, 7100);
+    return;
+  }
+
+  state.wakeWordArmedUntil = 0;
+  audioEl.volume = state.settings.volume ?? 0.85;
+  if (statusEl) statusEl.textContent = `🎙️ 收到指令：「${commandText}」正在执行...`;
+
+  // 1. Instant <50ms fast-path for volume / pause / stop / timer / speed / next
+  const instant = tryInstantLocalControl(commandText);
+  if (instant) {
+    renderDirectorReply(commandText, "", instant.reply_zh);
+    await executeDirectorAction(instant);
+    if (statusEl && state.handsFreeOn) {
+      statusEl.textContent = `✅ 已执行「${commandText}」· 继续待命中（叫「电台」或「小英」随时下下一条指令）`;
+    }
+    return;
+  }
+
+  // 2. Full Gemini AI path for switching Bible chapters, novels, news, questions, etc.
+  await sendDirectorCommand({ message: commandText });
+  if (statusEl && state.handsFreeOn) {
+    statusEl.textContent = `✅ 已执行「${commandText}」· 继续待命中（叫「电台」或「小英」随时下下一条指令）`;
+  }
+}
+
+function stopHandsFreeWakeWord() {
+  state.handsFreeOn = false;
+  state.wakeWordArmedUntil = 0;
+  if (state.handsFreeRec) {
+    try {
+      state.handsFreeRec.onend = null;
+      state.handsFreeRec.stop();
+    } catch (e) {}
+    state.handsFreeRec = null;
+  }
+  const btn = document.getElementById("btn-handsfree-wake");
+  const banner = document.getElementById("handsfree-banner");
+  if (btn) {
+    btn.classList.remove("guard-on");
+    btn.textContent = "👂 免提常开: 关";
+  }
+  if (banner) banner.classList.add("hidden");
+}
+
+function toggleHandsFreeWakeWord(forceVal = null) {
+  const next = forceVal !== null ? !!forceVal : !state.handsFreeOn;
+  if (!next) {
+    stopHandsFreeWakeWord();
+    showToast("已关闭免提语音唤醒");
+    return;
+  }
+
+  unlockAudioElement();
+  const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+  if (!SR) {
+    showToast("当前浏览器不支持常开语音唤醒，请用 Chrome / Edge 或 iPhone Safari 16+，也可点左侧「🎙️ 说话点播」", 4500);
+    return;
+  }
+
+  const startRec = () => {
+    if (!state.handsFreeOn) return;
+    const rec = new SR();
+    rec.lang = "zh-CN";
+    rec.continuous = true;
+    rec.interimResults = false;
+
+    rec.onresult = (event) => {
+      for (let i = event.resultIndex; i < event.results.length; i++) {
+        const r = event.results[i];
+        if (r && r.isFinal && r[0]?.transcript) {
+          handleHandsFreeTranscript(r[0].transcript);
+        }
+      }
+    };
+
+    rec.onerror = (e) => {
+      if (e.error === "not-allowed" || e.error === "service-not-allowed") {
+        stopHandsFreeWakeWord();
+        showToast("麦克风权限未开启，请在浏览器地址栏允许麦克风后重试", 4000);
+      }
+    };
+
+    rec.onend = () => {
+      // Automatically keep listening indefinitely while Hands-Free mode is ON!
+      if (state.handsFreeOn) {
+        setTimeout(() => {
+          if (state.handsFreeOn && !state.isDirectorRecording && !state.isRecording) {
+            try {
+              startRec();
+            } catch (e) {}
+          }
+        }, 350);
+      }
+    };
+
+    try {
+      rec.start();
+      state.handsFreeRec = rec;
+    } catch (e) {}
+  };
+
+  state._restartHandsFreeRec = startRec;
+  state.handsFreeOn = true;
+  const btn = document.getElementById("btn-handsfree-wake");
+  const banner = document.getElementById("handsfree-banner");
+  if (btn) {
+    btn.classList.add("guard-on");
+    btn.textContent = "👂 免提常开: 开";
+  }
+  if (banner) banner.classList.remove("hidden");
+  startRec();
+  showToast("🟢 免提唤醒已常开！以后直接叫「电台，音量小点 / 切到路加福音第三章 / 五分钟后关机」，不用碰屏幕！", 4500);
+}
+
 async function toggleDirectorMic() {
   const btn = document.getElementById("btn-director-mic");
   const label = document.getElementById("director-mic-label");
@@ -573,6 +846,12 @@ async function toggleDirectorMic() {
   }
 
   try {
+    const hadHandsFree = state.handsFreeOn;
+    if (hadHandsFree && state.handsFreeRec) {
+      try {
+        state.handsFreeRec.stop();
+      } catch (e) {}
+    }
     state.isDirectorRecording = true;
     state.directorRecorder = await startSmartVoiceRecorder({
       btn,
@@ -582,6 +861,13 @@ async function toggleDirectorMic() {
         state.isDirectorRecording = false;
         state.directorRecorder = null;
         await sendDirectorCommand({ audioBase64: base64, audioMime: mime });
+        if (state.handsFreeOn && state._restartHandsFreeRec) {
+          setTimeout(() => {
+            if (state.handsFreeOn && !state.isDirectorRecording && !state.isRecording) {
+              state._restartHandsFreeRec();
+            }
+          }, 400);
+        }
       },
     });
     if (!state.directorRecorder) state.isDirectorRecording = false;
@@ -948,7 +1234,7 @@ function stopAudioImmediately() {
   audioEl.pause();
   audioEl.removeAttribute("src");
   audioEl.load();
-  audioEl.volume = 1;
+  audioEl.volume = state.settings.volume ?? 0.85;
   syncPlayButtons(false);
 }
 
@@ -995,6 +1281,7 @@ async function playCurrentTrack() {
     }
     audioEl.src = url;
     audioEl.playbackRate = state.settings.speed;
+    audioEl.volume = state.settings.volume ?? 0.85;
     await audioEl.play();
     if (reqId !== state.playRequestId) return;
     document.getElementById("mini-meta").textContent = `${track.source || "个人英文电台"} · 点击展开全屏字幕`;
@@ -1225,15 +1512,17 @@ function fadeOutAndPause(reasonMsg = "🌙 已柔和淡出停播，晚安！") {
   clearInterval(fadeOutAndPause._id);
   stopSleepGuardPromptMic();
   stopContinuousMicGuard();
+  stopHandsFreeWakeWord();
   // Release manual wake lock on sleep shutdown so iPhone/iPad can turn off screen & save battery!
   state.wakeLockManual = false;
+  const savedVol = state.settings.volume ?? 0.85;
   if (audioEl.paused) {
-    audioEl.volume = 1;
+    audioEl.volume = savedVol;
     releaseWakeLock();
     return;
   }
   const steps = 20;
-  const startVol = audioEl.volume || 1;
+  const startVol = audioEl.volume || savedVol;
   let step = 0;
   fadeOutAndPause._id = setInterval(() => {
     step += 1;
@@ -1241,7 +1530,7 @@ function fadeOutAndPause(reasonMsg = "🌙 已柔和淡出停播，晚安！") {
     if (step >= steps) {
       clearInterval(fadeOutAndPause._id);
       audioEl.pause();
-      audioEl.volume = 1;
+      audioEl.volume = savedVol;
       releaseWakeLock();
       showToast(reasonMsg, 4500);
     }
@@ -1415,7 +1704,7 @@ function confirmStillAwake(msg = "✋ 好的，继续为你播放，20 分钟后
   stopSleepGuardPromptMic();
   state.sleepGuardPromptOpen = false;
   document.getElementById("sleep-guard-modal").classList.add("hidden");
-  audioEl.volume = 1;
+  audioEl.volume = state.settings.volume ?? 0.85;
   state.lastUserActivity = Date.now();
   if (state.settings.continuousMicGuard && state.sleepGuardEnabled) {
     startContinuousMicGuard();
@@ -2790,6 +3079,7 @@ function bindEvents() {
     }
   });
   document.getElementById("btn-director-mic").addEventListener("click", toggleDirectorMic);
+  document.getElementById("btn-handsfree-wake")?.addEventListener("click", () => toggleHandsFreeWakeWord());
   document.querySelectorAll(".director-quick-chips .chip").forEach((chip) => {
     chip.addEventListener("click", () => sendDirectorCommand({ message: chip.dataset.cmd }));
   });
@@ -3235,6 +3525,9 @@ When we start, greet me warmly in clear American English and ask which scenario 
   document.getElementById("seek-slider").addEventListener("input", (e) => {
     if (audioEl.duration) audioEl.currentTime = (parseFloat(e.target.value) / 100) * audioEl.duration;
   });
+  document.getElementById("player-volume")?.addEventListener("input", (e) => {
+    setAppVolume(parseInt(e.target.value, 10) / 100, false);
+  });
   document.getElementById("player-speed").addEventListener("change", (e) => {
     state.settings.speed = parseFloat(e.target.value);
     localStorage.setItem("er_speed", String(state.settings.speed));
@@ -3265,6 +3558,7 @@ async function init() {
 
   bindEvents();
   document.getElementById("player-speed").value = String(state.settings.speed);
+  setAppVolume(state.settings.volume, false);
   syncEnOnlyCheckboxes(state.settings.enOnlyMode);
   updateAiStatusIndicator();
   updateWakeLockButton();

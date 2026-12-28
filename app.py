@@ -1076,42 +1076,102 @@ class CommandRequest(BaseModel):
     voice: str = "en-US-AndrewNeural"
 
 
+def _parse_cn_or_digit_int(text: str, default: int = 0) -> int:
+    m = re.search(r"(\d+)", text)
+    if m:
+        return int(m.group(1))
+    cn_map = {"零": 0, "一": 1, "二": 2, "两": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9}
+    m2 = re.search(r"([一二两三四五六七八九]?十[一二三四五六七八九]?|[一二两三四五六七八九])", text)
+    if not m2:
+        return default
+    token = m2.group(1)
+    if token == "十":
+        return 10
+    if "十" in token:
+        left, right = token.split("十", 1)
+        tens = cn_map.get(left, 1) if left else 1
+        ones = cn_map.get(right, 0) if right else 0
+        return tens * 10 + ones
+    return cn_map.get(token, default)
+
+
+def _parse_explicit_volume_pct(text: str) -> int:
+    if any(k in text for k in ["一半", "50%", "百分之五十"]):
+        return 50
+    if any(k in text for k in ["最大", "满格", "100%", "百分之百"]):
+        return 100
+    m = re.search(r"(\d{1,3})\s*%", text)
+    if m:
+        return min(100, max(0, int(m.group(1))))
+    m2 = re.search(r"(?:调到|调至|设为|放到|开到|百分之)\s*(\d{1,3}|[一二两三四五六七八九]?十[一二三四五六七八九]?|[一二两三四五六七八九])", text)
+    if m2:
+        val = _parse_cn_or_digit_int(m2.group(1), -1)
+        if 0 <= val <= 100:
+            return val
+    return -1
+
+
 def _local_fallback_command(msg: str) -> dict[str, Any]:
     low = msg.strip().lower()
+    # Volume controls
+    if any(k in low for k in ["静音", "mute"]):
+        return {"user_transcript": msg, "action": "set_volume", "params": {"level": 0.0}, "reply_zh": "好的，已静音。", "reply_en": "Muted."}
+    if any(k in low for k in ["音量", "声音", "大声", "小声", "volume", "louder", "quieter"]):
+        pct = _parse_explicit_volume_pct(low)
+        if 0 <= pct <= 100:
+            return {"user_transcript": msg, "action": "set_volume", "params": {"level": round(pct / 100, 2)}, "reply_zh": f"好的，已把音量调到 {pct}%。", "reply_en": f"Volume set to {pct}%."}
+        if any(k in low for k in ["小", "低", "轻", "减", "降", "down", "lower", "quiet", "soft"]):
+            return {"user_transcript": msg, "action": "volume_down", "params": {"step": 0.2}, "reply_zh": "好的，已经把音量调小了一点。", "reply_en": "Turned the volume down."}
+        if any(k in low for k in ["大", "高", "响", "加", "升", "up", "louder", "higher"]):
+            return {"user_transcript": msg, "action": "volume_up", "params": {"step": 0.2}, "reply_zh": "好的，已经把音量调大了一点。", "reply_en": "Turned the volume up."}
+    # Sleep timer (supports "五分钟后关机", "5分钟后停", etc.)
+    if any(k in low for k in ["分钟", "定个时", "定时", "timer", "minutes"]):
+        mins = _parse_cn_or_digit_int(low, 15)
+        if any(k in low for k in ["睡前", "连播", "bedtime"]):
+            return {"user_transcript": msg, "action": "start_bedtime", "params": {"minutes": mins}, "reply_zh": f"晚安！已开启睡前连播，{mins} 分钟后自动关闭。", "reply_en": f"Starting bedtime radio for {mins} minutes."}
+        return {"user_transcript": msg, "action": "set_timer", "params": {"minutes": mins}, "reply_zh": f"好的，已设置 {mins} 分钟后柔和淡出关机。", "reply_en": f"Sleep timer set for {mins} minutes."}
     if any(k in low for k in ["暂停", "停一下", "pause"]):
         return {"user_transcript": msg, "action": "pause", "params": {}, "reply_zh": "好的，已为你暂停播放。", "reply_en": "Paused playback."}
-    if any(k in low for k in ["关闭", "停止", "关掉", "stop", "shut"]):
+    if any(k in low for k in ["关闭", "停止", "关掉", "关机", "stop", "shut"]):
         return {"user_transcript": msg, "action": "stop", "params": {}, "reply_zh": "好的，已停止播放。", "reply_en": "Stopped playback."}
     if any(k in low for k in ["继续", "播放", "resume", "play"]):
-        if not any(k in low for k in ["新闻", "圣经", "基督山", "传记", "历史", "演讲", "ted", "睡前", "news", "bible"]):
+        if not any(k in low for k in ["新闻", "圣经", "福音", "诗篇", "创世", "基督山", "盖茨比", "海明威", "太阳", "汤姆", "传记", "历史", "演讲", "ted", "睡前", "大学", "news", "bible"]):
             return {"user_transcript": msg, "action": "resume", "params": {}, "reply_zh": "好的，继续为你播放。", "reply_en": "Resuming playback."}
     if any(k in low for k in ["下一条", "下一首", "下一章", "换一个", "next"]):
         return {"user_transcript": msg, "action": "next", "params": {}, "reply_zh": "好的，切换到下一条。", "reply_en": "Skipping to the next track."}
     if any(k in low for k in ["上一条", "上一首", "上一章", "prev"]):
         return {"user_transcript": msg, "action": "prev", "params": {}, "reply_zh": "好的，回到上一条。", "reply_en": "Going back to the previous track."}
     if any(k in low for k in ["睡前", "睡觉", "bedtime", "sleep"]):
-        m = re.search(r"(\d+)", low)
-        mins = int(m.group(1)) if m else 30
+        mins = _parse_cn_or_digit_int(low, 30)
         return {"user_transcript": msg, "action": "start_bedtime", "params": {"minutes": mins}, "reply_zh": f"晚安！已开启睡前连播，{mins} 分钟后自动关闭。", "reply_en": f"Good night! Starting bedtime radio for {mins} minutes."}
-    if any(k in low for k in ["定时", "分钟后", "timer"]):
-        m = re.search(r"(\d+)", low)
-        mins = int(m.group(1)) if m else 30
-        return {"user_transcript": msg, "action": "set_timer", "params": {"minutes": mins}, "reply_zh": f"已设置 {mins} 分钟后自动停止播放。", "reply_en": f"Sleep timer set for {mins} minutes."}
     if any(k in low for k in ["慢一点", "慢点", "slower"]):
         return {"user_transcript": msg, "action": "set_speed", "params": {"speed": 0.85}, "reply_zh": "好的，已将语速放慢到 0.85x。", "reply_en": "Slowed playback speed to 0.85x."}
     if any(k in low for k in ["快一点", "快点", "faster"]):
         return {"user_transcript": msg, "action": "set_speed", "params": {"speed": 1.15}, "reply_zh": "好的，已将语速调快到 1.15x。", "reply_en": "Increased playback speed to 1.15x."}
-    if any(k in low for k in ["圣经", "诗篇", "创世记", "bible", "psalm", "genesis"]):
-        book = "PSA" if "诗篇" in low or "psalm" in low else ("JHN" if "约翰" in low else "GEN")
-        m = re.search(r"(\d+)", low)
-        ch = int(m.group(1)) if m else (23 if book == "PSA" else 0)
-        return {"user_transcript": msg, "action": "play_bible", "params": {"book": book, "chapter": ch, "bedtime_story": False}, "reply_zh": "好的，正在为你打开现代英语圣经并开始朗读。", "reply_en": "Opening the modern English Bible now."}
-    if any(k in low for k in ["基督山", "monte cristo"]):
-        return {"user_transcript": msg, "action": "play_book", "params": {"query": "Count of Monte Cristo"}, "reply_zh": "好的，正在为你调出《基督山伯爵》真人英文有声书。", "reply_en": "Loading The Count of Monte Cristo audiobook."}
-    if any(k in low for k in ["富兰克林", "franklin"]):
-        return {"user_transcript": msg, "action": "play_book", "params": {"query": "Autobiography of Benjamin Franklin"}, "reply_zh": "好的，正在调出《富兰克林自传》有声书。", "reply_en": "Loading Benjamin Franklin's Autobiography."}
-    if any(k in low for k in ["林肯", "lincoln"]):
-        return {"user_transcript": msg, "action": "play_book", "params": {"query": "Life of Abraham Lincoln"}, "reply_zh": "好的，正在调出《林肯传》有声书。", "reply_en": "Loading Abraham Lincoln biography."}
+    bible_map = [
+        ("路加", "LUK"), ("马太", "MAT"), ("马可", "MRK"), ("约翰福音", "JHN"), ("约翰", "JHN"),
+        ("创世", "GEN"), ("出埃及", "EXO"), ("诗篇", "PSA"), ("箴言", "PRO"), ("使徒", "ACT"),
+        ("罗马", "ROM"), ("哥林多前", "1CO"), ("启示录", "REV"), ("但以理", "DAN"), ("约伯", "JOB"),
+    ]
+    matched_book = next((code for kw, code in bible_map if kw in low), None)
+    if matched_book or any(k in low for k in ["圣经", "bible", "psalm", "genesis", "luke", "matthew", "john"]):
+        book = matched_book or ("PSA" if "psalm" in low else ("LUK" if "luke" in low else ("JHN" if "john" in low else "")))
+        ch = _parse_cn_or_digit_int(low, 0)
+        return {"user_transcript": msg, "action": "play_bible", "params": {"book": book, "chapter": ch, "bedtime_story": False}, "reply_zh": "好的，正在为你切换现代英语圣经并开始朗读。", "reply_en": "Switching to the modern English Bible now."}
+    book_map = [
+        ("盖茨比", "Great Gatsby"), ("gatsby", "Great Gatsby"),
+        ("太阳照常升起", "Sun Also Rises"), ("海明威", "Sun Also Rises"),
+        ("基督山", "Count of Monte Cristo"), ("monte cristo", "Count of Monte Cristo"),
+        ("汤姆叔叔", "Uncle Tom's Cabin"), ("uncle tom", "Uncle Tom's Cabin"),
+        ("野性的呼唤", "Call of the Wild"), ("巴比特", "Babbitt"),
+        ("纯真年代", "Age of Innocence"), ("哈克贝利", "Adventures of Huckleberry Finn"),
+        ("福尔摩斯", "Adventures of Sherlock Holmes"), ("富兰克林", "Autobiography of Benjamin Franklin"),
+        ("海伦", "The Story of My Life"), ("林肯", "Life of Abraham Lincoln"),
+    ]
+    for kw, bq in book_map:
+        if kw in low:
+            ch = _parse_cn_or_digit_int(low, 1)
+            return {"user_transcript": msg, "action": "play_book", "params": {"query": bq, "chapter": ch}, "reply_zh": f"好的，正在为你调出《{bq}》第 {ch} 章。", "reply_en": f"Loading {bq}, Chapter {ch}."}
     if any(k in low for k in ["大学", "申请大学", "招生", "college", "admission"]):
         return {"user_transcript": msg, "action": "play_talks", "params": {"source": "college_bound"}, "reply_zh": "好的，正在为你播放美国大学申请攻略电台。", "reply_en": "Playing the US college admissions podcast."}
     if any(k in low for k in ["育儿", "孩子", "教育", "家长", "parenting", "education"]):
@@ -1173,17 +1233,20 @@ async def ai_command(
         + (f"Current track excerpt: {req.current_text[:1200]}\n" if req.current_text else "")
         + "\nChoose the best action from this exact list:\n"
         '- "play_news": params {"category": "all"|"us"|"world"|"china"|"podcasts"}\n'
-        '- "play_bible": params {"book": 3-letter USFM code like "GEN","EXO","PSA","PRO","MAT","LUK","JHN","1CO","1SA","DAN" or "" for current/last book, "chapter": integer or 0 for current/last chapter, "bedtime_story": boolean}\n'
-        '- "play_book": params {"query": English book title or author to search on LibriVox, e.g. "Count of Monte Cristo", "Autobiography of Benjamin Franklin", "Short History of the World", "Great Gatsby", "Sherlock Holmes", "Life of Abraham Lincoln", "Story of My Life", "Art of War"}\n'
+        '- "play_bible": params {"book": 3-letter USFM code like "GEN","EXO","PSA","PRO","MAT","MRK","LUK","JHN","ACT","ROM","1CO","1SA","DAN","REV" or "" for current/last book, "chapter": integer or 0 for current/last chapter, "bedtime_story": boolean}\n'
+        '- "play_book": params {"query": English book title or author e.g. "Great Gatsby", "Sun Also Rises", "Count of Monte Cristo", "Uncle Tom\'s Cabin", "Call of the Wild", "Babbitt", "Age of Innocence", "Adventures of Huckleberry Finn", "Adventures of Sherlock Holmes", "Autobiography of Benjamin Franklin", "Short History of the World", "chapter": integer starting at 1 (default 1)}\n'
         '- "play_talks": params {"source": "college_bound"|"college_process"|"voa_edu"|"parenting"|"great_lives"|"voa_bio"|"us_history"|"rest_history"|"history"|"life_kit"|"npr_upfirst"|"ted"|"bbc6min"|"voa_stories"}\n'
-        '- "start_bedtime": params {"minutes": 15|30|45|60}\n'
+        '- "start_bedtime": params {"minutes": integer e.g. 15, 30, 45, 60}\n'
+        '- "volume_up": params {"step": 0.2} (when user says louder / 音量大点 / 大声点)\n'
+        '- "volume_down": params {"step": 0.2} (when user says quieter / 音量小点 / 小声点 / 调低声音)\n'
+        '- "set_volume": params {"level": number between 0.0 and 1.0} (e.g. 0.3 for 30%, 0.0 for mute)\n'
         '- "pause": params {}\n'
         '- "resume": params {}\n'
         '- "stop": params {}\n'
         '- "next": params {}\n'
         '- "prev": params {}\n'
         '- "set_speed": params {"speed": number between 0.75 and 1.25}\n'
-        '- "set_timer": params {"minutes": 0|15|30|45|60|-1}\n'
+        '- "set_timer": params {"minutes": integer e.g. 5, 10, 15, 30, 60 or 0 to cancel or -1 after track}\n'
         '- "open_coach": params {"scenario_id": "school_parent"|"phone_ivr"|"shopping"|"restaurant"|"doctor"|"car_repair"|"airport"|"smalltalk"|"news_chat"|"bible_life"|"translator"}\n'
         '- "open_vocab": params {} (when user asks to open or review their vocabulary notebook)\n'
         '- "define_word": params {"word": single English word/phrase the user asked to define}\n'

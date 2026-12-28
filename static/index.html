@@ -58,9 +58,18 @@
       <div class="director-top">
         <div class="director-title">
           <strong>🤖 AI 电台对话助手</strong>
-          <span class="hint-text">直接说或打字就能点播、切台、暂停/关闭、查词或提问</span>
+          <span class="hint-text">开启免提后随时叫「电台」或「小英」控台，和家人说话不误触发</span>
         </div>
-        <button id="btn-test-ai-quick" class="btn-ghost small" title="测试 Google API Key 是否正常">🧪 检测 AI</button>
+        <div class="bar-actions">
+          <button id="btn-handsfree-wake" class="btn-accent small" title="开启后一直待命，叫「电台」或「小英」+指令即可全程免手触控">
+            👂 免提常开: 关
+          </button>
+          <button id="btn-test-ai-quick" class="btn-ghost small" title="测试 Google API Key 是否正常">🧪 检测 AI</button>
+        </div>
+      </div>
+
+      <div id="handsfree-banner" class="context-pill hidden" style="margin-top:0;margin-bottom:10px">
+        <span id="handsfree-status-text">🟢 免提待命中：叫「电台」或「小英」+指令（如“电台，音量小点 / 切到路加福音第三章 / 五分钟后关机 / 暂停”），普通聊天不误触发</span>
       </div>
 
       <div class="director-composer">
@@ -523,6 +532,10 @@
         <button id="btn-seek-fwd" class="icon-btn" title="前进15秒">15s ↻</button>
       </div>
       <div class="extra-controls-row">
+        <label class="inline-select">
+          <span>🔊 音量 <span id="volume-pct">85%</span></span>
+          <input type="range" id="player-volume" min="0" max="100" value="85" style="width:90px;accent-color:#60a5fa" />
+        </label>
         <label class="inline-select">
           <span>语速</span>
           <select id="player-speed">
