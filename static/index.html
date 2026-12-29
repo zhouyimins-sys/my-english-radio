@@ -43,7 +43,7 @@
   <nav class="main-nav" role="tablist">
     <button class="nav-tab active" data-tab="news">📰 新闻</button>
     <button class="nav-tab" data-tab="bible">📖 圣经</button>
-    <button class="nav-tab" data-tab="novels">📚 英文小说</button>
+    <button class="nav-tab" data-tab="novels">📚 小说与传记</button>
     <button class="nav-tab" data-tab="radio">📻 升学与传记电台</button>
     <button class="nav-tab" data-tab="coach">🗣️ 口语</button>
     <button class="nav-tab" data-tab="vocab">📒 单词簿 <span id="vocab-badge" class="badge hidden">0</span></button>
@@ -115,6 +115,10 @@
           <button id="btn-lr-ask" class="btn-ghost small">🗣️ 问 AI</button>
           <button id="btn-lr-toggle" class="btn-ghost small">收起字幕</button>
         </div>
+      </div>
+      <div id="switch-loading-bar" class="switch-loading-bar hidden">
+        <span class="pulse-dot"></span>
+        <span id="switch-loading-text">正在切换节目...</span>
       </div>
       <div id="lr-status" class="hint-text hidden" style="margin-top:6px;color:#fbbf24"></div>
       <div class="lr-pager-bar">
@@ -240,17 +244,33 @@
       </div>
     </section>
 
-    <!-- ==================== TAB 3: ENGLISH NOVELS (DIRECT ACCESS!) ==================== -->
+    <!-- ==================== TAB 3: NOVELS, BIOGRAPHIES & LITERATURE ==================== -->
     <section id="tab-novels" class="tab-panel">
       <div class="chip-row" id="novels-subtabs">
-        <button class="chip active" data-nsub="curated">🌟 精选美国现代与经典小说</button>
+        <button class="chip active" data-nsub="curated">📚 全部小说与传记书架 (20本)</button>
         <button class="chip" data-nsub="search">🔍 搜索全网数万本免费有声书</button>
         <button class="chip" data-nsub="custom">📝 导入自己的英文书 (.txt)</button>
       </div>
 
-      <!-- Sub-panel: Curated Novels -->
+      <!-- Sub-panel: Curated Novels & Biographies Shelf -->
       <div id="novels-sub-curated" class="sub-panel active">
-        <p class="hint-banner">精选 100% 合法免费公版名著（含《了不起的盖茨比》《太阳照常升起》《基督山伯爵》《汤姆叔叔的小屋》《野性的呼唤》等）：真人美音 MP3 朗读 + 自动匹配原版英文章节文字逐句同步滚屏！</p>
+        <!-- Recent Reading Resume Bar (for rotating across multiple books!) -->
+        <div id="books-continue-shelf" class="continue-shelf hidden">
+          <div class="sub-heading" style="margin:0 0 8px">🔖 最近在读（轮流听·自动记住每本章节，点一下直接续播）</div>
+          <div id="books-continue-list" class="chip-row wrap"></div>
+        </div>
+
+        <!-- Category Filters -->
+        <div class="chip-row wrap" id="book-group-chips" style="margin-bottom:10px">
+          <button class="chip active" data-bgroup="all">📚 全部 20 本名著</button>
+          <button class="chip" data-bgroup="american_novels">🇺🇸 美国现代与经典小说 (9)</button>
+          <button class="chip" data-bgroup="world_classics">🌍 世界传奇与冒险名著 (6)</button>
+          <button class="chip" data-bgroup="bio_history">👑 人物传记与历史名著 (5)</button>
+        </div>
+
+        <!-- Scannable Full Book Directory Bar -->
+        <div id="curated-books-index" class="book-index-bar"></div>
+
         <div id="curated-books-grid" class="card-grid"></div>
       </div>
 

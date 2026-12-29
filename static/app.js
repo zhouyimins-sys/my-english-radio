@@ -64,6 +64,14 @@ const state = {
   handsFreeOn: false,
   handsFreeRec: null,
   wakeWordArmedUntil: 0,
+  bookProgress: JSON.parse(localStorage.getItem("er_book_progress") || "{}"),
+  curatedBooks: [],
+  bookGroupFilter: "all",
+  apiCache: new Map(),
+  lastAudioTime: 0,
+  lastAudioProgressAt: 0,
+  stallRecoverCount: 0,
+  isRecoveringStall: false,
 };
 
 const audioEl = document.getElementById("global-audio");
@@ -106,8 +114,48 @@ function apiHeaders(extra = {}) {
   return h;
 }
 
-async function apiGet(url) {
-  const resp = await fetch(url, { headers: apiHeaders() });
+async function fetchWithTimeout(url, options = {}, timeoutMs = 24000) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...options, signal: controller.signal });
+  } catch (err) {
+    if (err && err.name === "AbortError") {
+      throw new Error("网络响应超时，正在自动重试...");
+    }
+    throw err;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function apiGet(url, { cacheTtlMs = 0, timeoutMs = 22000 } = {}) {
+  if (cacheTtlMs > 0) {
+    const hit = state.apiCache.get(url);
+    if (hit && Date.now() - hit.ts < cacheTtlMs) return hit.data;
+  }
+  const resp = await fetchWithTimeout(url, { headers: apiHeaders() }, timeoutMs);
+  if (!resp.ok) {
+    const err = await resp.json().catch(() => ({ detail: `HTTP ${resp.status}` }));
+    throw new Error(err.detail || `HTTP ${resp.status}`);
+  }
+  const data = await resp.json();
+  if (cacheTtlMs > 0) {
+    state.apiCache.set(url, { ts: Date.now(), data });
+  }
+  return data;
+}
+
+async function apiPost(url, body, { timeoutMs = 26000 } = {}) {
+  const resp = await fetchWithTimeout(
+    url,
+    {
+      method: "POST",
+      headers: apiHeaders({ "Content-Type": "application/json" }),
+      body: JSON.stringify(body),
+    },
+    timeoutMs
+  );
   if (!resp.ok) {
     const err = await resp.json().catch(() => ({ detail: `HTTP ${resp.status}` }));
     throw new Error(err.detail || `HTTP ${resp.status}`);
@@ -115,17 +163,22 @@ async function apiGet(url) {
   return resp.json();
 }
 
-async function apiPost(url, body) {
-  const resp = await fetch(url, {
-    method: "POST",
-    headers: apiHeaders({ "Content-Type": "application/json" }),
-    body: JSON.stringify(body),
-  });
-  if (!resp.ok) {
-    const err = await resp.json().catch(() => ({ detail: `HTTP ${resp.status}` }));
-    throw new Error(err.detail || `HTTP ${resp.status}`);
+function setSwitchingStatus(msg) {
+  const bar = document.getElementById("switch-loading-bar");
+  const txt = document.getElementById("switch-loading-text");
+  const panel = document.getElementById("live-reader-panel");
+  if (panel) panel.classList.remove("hidden");
+  if (bar && txt) {
+    txt.textContent = msg;
+    bar.classList.remove("hidden");
   }
-  return resp.json();
+  const miniMeta = document.getElementById("mini-meta");
+  if (miniMeta) miniMeta.textContent = `⏳ ${msg}`;
+}
+
+function clearSwitchingStatus() {
+  const bar = document.getElementById("switch-loading-bar");
+  if (bar) bar.classList.add("hidden");
 }
 
 function speedToEdgeRate() {
@@ -133,15 +186,19 @@ function speedToEdgeRate() {
 }
 
 async function fetchTtsBlob(text, voice) {
-  const resp = await fetch("/api/tts/raw", {
-    method: "POST",
-    headers: apiHeaders({ "Content-Type": "application/json" }),
-    body: JSON.stringify({
-      text,
-      voice: voice || state.settings.voice,
-      rate: speedToEdgeRate(),
-    }),
-  });
+  const resp = await fetchWithTimeout(
+    "/api/tts/raw",
+    {
+      method: "POST",
+      headers: apiHeaders({ "Content-Type": "application/json" }),
+      body: JSON.stringify({
+        text,
+        voice: voice || state.settings.voice,
+        rate: speedToEdgeRate(),
+      }),
+    },
+    24000
+  );
   if (!resp.ok) {
     const err = await resp.json().catch(() => ({ detail: `HTTP ${resp.status}` }));
     throw new Error(err.detail || `TTS 失败 HTTP ${resp.status}`);
@@ -157,10 +214,10 @@ function base64ToAudioBlob(b64, mime = "audio/mpeg") {
   return new Blob([bytes], { type: mime });
 }
 
-function splitTextIntoPages(text, maxChars = 2400) {
+function splitTextIntoPages(text, maxChars = 1500, firstPageChars = 900) {
   const clean = (text || "").trim();
   if (!clean) return [];
-  if (clean.length <= maxChars) return [clean];
+  if (clean.length <= firstPageChars) return [clean];
   const sentences = clean
     .split(/(?<=[.!?。！？])\s+|\n+/)
     .map((s) => s.trim())
@@ -168,7 +225,8 @@ function splitTextIntoPages(text, maxChars = 2400) {
   const pages = [];
   let buf = "";
   for (const s of sentences) {
-    if (buf && buf.length + s.length + 1 > maxChars) {
+    const limit = pages.length === 0 ? firstPageChars : maxChars;
+    if (buf && buf.length + s.length + 1 > limit) {
       pages.push(buf.trim());
       buf = s;
     } else {
@@ -180,27 +238,51 @@ function splitTextIntoPages(text, maxChars = 2400) {
 }
 
 async function fetchTtsTimed(text, voice) {
-  const data = await apiPost("/api/tts/timed", {
-    text,
-    voice: voice || state.settings.voice,
-    rate: speedToEdgeRate(),
-  });
-  const blob = base64ToAudioBlob(data.audio_base64, "audio/mpeg");
-  return { blob, segments: data.segments || [] };
+  let lastErr = null;
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    try {
+      const data = await apiPost(
+        "/api/tts/timed",
+        {
+          text,
+          voice: voice || state.settings.voice,
+          rate: speedToEdgeRate(),
+        },
+        { timeoutMs: 22000 }
+      );
+      const blob = base64ToAudioBlob(data.audio_base64, "audio/mpeg");
+      return { blob, segments: data.segments || [] };
+    } catch (err) {
+      lastErr = err;
+      if (attempt < 2) {
+        await new Promise((r) => setTimeout(r, 450));
+      }
+    }
+  }
+  throw lastErr || new Error("语音合成超时，请重试");
 }
 
 async function resolveTrackAudioUrl(track) {
   if (track.cachedUrl) return track.cachedUrl;
   if (track.audioUrl) return track.audioUrl;
+  // Deduplicate concurrent prefetch & playback requests so we never fire duplicate TTS calls!
+  if (track._resolvePromise) return track._resolvePromise;
   const spoken = track.ttsText || track.text;
   if (!spoken) throw new Error("该条目没有可朗读的文本");
-  const { blob, segments } = await fetchTtsTimed(spoken, track.voice || state.settings.voice);
-  track._blob = blob;
-  track.audioUrl = URL.createObjectURL(blob);
-  if (segments.length) {
-    track.segments = segments;
-  }
-  return track.audioUrl;
+  track._resolvePromise = fetchTtsTimed(spoken, track.voice || state.settings.voice)
+    .then(({ blob, segments }) => {
+      track._blob = blob;
+      track.audioUrl = URL.createObjectURL(blob);
+      if (segments.length) {
+        track.segments = segments;
+      }
+      return track.audioUrl;
+    })
+    .catch((err) => {
+      track._resolvePromise = null;
+      throw err;
+    });
+  return track._resolvePromise;
 }
 
 async function speakWordAloud(word) {
@@ -415,10 +497,11 @@ async function executeDirectorAction(res) {
     const q = p.query || "Great Gatsby";
     const ch = Math.max(1, parseInt(p.chapter || 1, 10));
     switchTab("novels");
+    setSwitchingStatus(`正在为你切换《${q}》第 ${ch} 章...`);
     showToast(`📚 正在为你加载《${q}》第 ${ch} 章...`);
     // Try precision millisecond-synced Gutenberg chapter first, fallback to LibriVox human tracks
     try {
-      const tocCheck = await apiGet(`/api/books/toc?title=${encodeURIComponent(q)}`);
+      const tocCheck = await apiGet(`/api/books/toc?title=${encodeURIComponent(q)}`, { cacheTtlMs: 900000 });
       if (tocCheck.found && tocCheck.total_chapters > 0) {
         await playPrecisionSyncedNovelChapter(q, tocCheck.book_title || q, Math.min(ch, tocCheck.total_chapters));
         return;
@@ -1238,15 +1321,103 @@ function stopAudioImmediately() {
   syncPlayButtons(false);
 }
 
-function prefetchNextQueueTrack() {
-  const next = state.queue[state.queueIndex + 1];
-  if (!next || next.audioUrl || next.cachedUrl || !next.text || next._prefetching) return;
-  next._prefetching = true;
-  resolveTrackAudioUrl(next)
-    .catch(() => {})
-    .finally(() => {
-      next._prefetching = false;
-    });
+function prefetchNextQueueTrack(ahead = 2) {
+  // Pre-synthesize the next 2 pages in background RAM so page flips have ZERO wait & never stall!
+  for (let offset = 1; offset <= ahead; offset++) {
+    const next = state.queue[state.queueIndex + offset];
+    if (!next || next.audioUrl || next.cachedUrl || next._resolvePromise || !next.text) continue;
+    resolveTrackAudioUrl(next).catch(() => {});
+  }
+}
+
+async function recoverStalledAudio(reason = "网络卡顿") {
+  const track = state.queue[state.queueIndex];
+  if (!track || state.isRecoveringStall) return;
+  const reqId = state.playRequestId;
+  state.isRecoveringStall = true;
+  state.stallRecoverCount += 1;
+
+  const resumeTime = Math.max(0, (audioEl.currentTime || 0) - 1);
+  setSwitchingStatus(`🔄 检测到${reason}，正在自动续接恢复播放（第 ${state.stallRecoverCount} 次）...`);
+
+  try {
+    if (track.isOriginalAudio && state.stallRecoverCount >= 3 && track.text && track.text.length > 40) {
+      // Remote MP3 host failed 3 times -> seamlessly fall back to timed AI TTS so reading NEVER stops dead!
+      showToast("原声服务器暂时卡顿，已自动切换为精准美音续播本章！", 4000);
+      const pages = splitTextIntoPages(track.text, 1500, 900);
+      const fallbackTracks = pages.map((p, idx) => ({
+        ...track,
+        id: `${track.id}_ai_fb_p${idx + 1}`,
+        title: pages.length > 1 ? `${track.title} (续播第 ${idx + 1}/${pages.length} 页)` : track.title,
+        text: p,
+        audioUrl: null,
+        cachedUrl: null,
+        _resolvePromise: null,
+        isOriginalAudio: false,
+        skipAutoTranscribe: false,
+        segments: null,
+      }));
+      state.isRecoveringStall = false;
+      state.stallRecoverCount = 0;
+      await playQueue(fallbackTracks, 0);
+      return;
+    }
+
+    if (!track.isOriginalAudio && track.text) {
+      // Re-synthesize TTS blob cleanly if local blob/network failed
+      track.audioUrl = null;
+      track._resolvePromise = null;
+      const freshUrl = await resolveTrackAudioUrl(track);
+      if (reqId !== state.playRequestId) return;
+      audioEl.src = freshUrl;
+    } else if (track.audioUrl) {
+      // Reload remote MP3 cleanly at the exact resume position
+      const baseSrc = track.cachedUrl || track.audioUrl;
+      audioEl.src = baseSrc;
+      audioEl.load();
+    }
+
+    audioEl.playbackRate = state.settings.speed;
+    audioEl.volume = state.settings.volume ?? 0.85;
+    if (resumeTime > 2) {
+      const seekOnce = () => {
+        audioEl.removeEventListener("loadedmetadata", seekOnce);
+        if (audioEl.duration && resumeTime < audioEl.duration - 1) {
+          try {
+            audioEl.currentTime = resumeTime;
+          } catch (e) {}
+        }
+      };
+      audioEl.addEventListener("loadedmetadata", seekOnce);
+    }
+    await audioEl.play();
+    if (reqId !== state.playRequestId) return;
+    state.lastAudioProgressAt = Date.now();
+    clearSwitchingStatus();
+    showToast("✅ 已自动恢复播放！", 2000);
+  } catch (err) {
+    if (reqId !== state.playRequestId) return;
+    if (state.stallRecoverCount < 3) {
+      setTimeout(() => {
+        if (reqId === state.playRequestId) {
+          state.isRecoveringStall = false;
+          recoverStalledAudio("重新连接");
+        }
+      }, 1500);
+      return;
+    }
+    clearSwitchingStatus();
+    if (state.queueIndex + 1 < state.queue.length) {
+      showToast("当前段多次连接失败，已自动跳到下一段继续播", 3000);
+      state.isRecoveringStall = false;
+      state.stallRecoverCount = 0;
+      await playNextInQueue();
+      return;
+    }
+    showToast("网络暂时中断，点一下播放键即可续播", 3500);
+  } finally {
+    state.isRecoveringStall = false;
+  }
 }
 
 async function playCurrentTrack() {
@@ -1256,11 +1427,25 @@ async function playCurrentTrack() {
   // Immediately flush old audio buffer BEFORE any await so previous chapter can NEVER replay a single syllable!
   const reqId = ++state.playRequestId;
   state.syncOffsetSec = 0;
+  state.stallRecoverCount = 0;
+  state.isRecoveringStall = false;
+  state.lastAudioTime = 0;
+  state.lastAudioProgressAt = Date.now();
   stopAudioImmediately();
+
+  // Save reading bookmark automatically for novels & biographies so user can rotate between books effortlessly!
+  if (track.type === "novel" && track.bookTitle) {
+    saveBookProgress(track.bookTitle, track.zhTitle || track.bookTitle, track.chapterNum || 1, track.pageNum || 1, track.totalChapters || 0);
+  }
 
   document.getElementById("mini-player").classList.remove("hidden");
   document.getElementById("mini-title").textContent = track.title;
-  document.getElementById("mini-meta").textContent = track.audioUrl ? "正在缓冲真人音频..." : "正在生成精准同步音频...";
+  const loadMsg = track.cachedUrl
+    ? `正在加载离线音频：${track.title}`
+    : track.audioUrl
+    ? `正在缓冲真人音频：${track.title}`
+    : `正在准备语音与同步字幕（约 1-2 秒）：${track.title}`;
+  setSwitchingStatus(loadMsg);
   document.getElementById("mini-progress-fill").style.width = "0%";
   document.getElementById("seek-slider").value = 0;
   document.getElementById("player-source-badge").textContent = track.badge || "电台";
@@ -1284,27 +1469,30 @@ async function playCurrentTrack() {
     audioEl.volume = state.settings.volume ?? 0.85;
     await audioEl.play();
     if (reqId !== state.playRequestId) return;
+    clearSwitchingStatus();
+    state.lastAudioProgressAt = Date.now();
     document.getElementById("mini-meta").textContent = `${track.source || "个人英文电台"} · 点击展开全屏字幕`;
     updateMediaSession(track);
     syncPlayButtons(true);
     state.activeSubIndex = -1;
     syncActiveSubtitle(audioEl.currentTime || 0, audioEl.duration || 0);
     autoLoadSubtitlesIfNeeded(track, reqId);
-    // Silently pre-fetch next page in background so switching pages has ZERO wait!
-    prefetchNextQueueTrack();
+    // Silently pre-fetch next 2 pages in background RAM so page flips have ZERO wait!
+    prefetchNextQueueTrack(2);
   } catch (err) {
     if (reqId !== state.playRequestId || err?.name === "AbortError") return;
     console.error(err);
-    // In a multi-track Bedtime/News queue, auto-skip cleanly if one track transiently fails instead of freezing!
+    clearSwitchingStatus();
+    // In a multi-track Bedtime/News/Novel queue, retry once or auto-skip cleanly instead of freezing!
     if (state.queueIndex + 1 < state.queue.length) {
-      showToast(`当前条目加载异常，自动切到下一条...`, 2500);
+      showToast(`当前页加载异常，自动切到下一页继续播...`, 2500);
       state.queueIndex += 1;
       setTimeout(() => {
         if (reqId === state.playRequestId) playCurrentTrack();
       }, 600);
       return;
     }
-    document.getElementById("mini-meta").textContent = "请再点一下播放键开始";
+    document.getElementById("mini-meta").textContent = "加载超时，请点播放键重试";
     showToast(`切换提示：${err.message}`, 3200);
     syncPlayButtons(false);
   }
@@ -1319,8 +1507,10 @@ async function playNextInQueue() {
   const current = state.queue[state.queueIndex];
   const autoNext = document.getElementById("bible-auto-next")?.checked;
   if (current && current.type === "bible" && autoNext && current.nextChapter) {
+    setSwitchingStatus(`正在自动续播下一章：第 ${current.nextChapter} 章...`);
     showToast(`自动续播下一章：第 ${current.nextChapter} 章`);
     state.bibleState.chapter = current.nextChapter;
+    document.getElementById("bible-chapter").value = String(state.bibleState.chapter);
     localStorage.setItem("er_bible_state", JSON.stringify(state.bibleState));
     const data = await loadBibleChapter(
       state.bibleState.translation,
@@ -1330,6 +1520,20 @@ async function playNextInQueue() {
     if (data) await playBibleCurrent(data);
     return;
   }
+  // Seamless next-chapter auto-advance for novels & biographies!
+  if (
+    current &&
+    current.type === "novel" &&
+    current.bookTitle &&
+    current.chapterNum &&
+    (!current.totalChapters || current.chapterNum < current.totalChapters)
+  ) {
+    const nextCh = current.chapterNum + 1;
+    showToast(`📖 本章已读完，自动续播《${current.zhTitle || current.bookTitle}》第 ${nextCh} 章...`, 3000);
+    await playPrecisionSyncedNovelChapter(current.bookTitle, current.zhTitle, nextCh);
+    return;
+  }
+  clearSwitchingStatus();
   showToast("队列已全部播完");
 }
 
@@ -1374,9 +1578,22 @@ let syncHeartbeatId = null;
 
 function startSyncHeartbeat() {
   clearInterval(syncHeartbeatId);
+  state.lastAudioProgressAt = Date.now();
+  state.lastAudioTime = audioEl.currentTime || 0;
   syncHeartbeatId = setInterval(() => {
-    if (!audioEl.paused) {
-      syncActiveSubtitle(audioEl.currentTime || 0, audioEl.duration || 0);
+    if (!audioEl.paused && !audioEl.ended) {
+      const cur = audioEl.currentTime || 0;
+      syncActiveSubtitle(cur, audioEl.duration || 0);
+      // Anti-freeze watchdog: if audio stopped advancing for 8 seconds while supposed to be playing, auto-recover!
+      if (Math.abs(cur - state.lastAudioTime) > 0.05) {
+        state.lastAudioTime = cur;
+        state.lastAudioProgressAt = Date.now();
+        state.stallRecoverCount = 0;
+        clearSwitchingStatus();
+      } else if (!state.isRecoveringStall && Date.now() - state.lastAudioProgressAt > 8000) {
+        state.lastAudioProgressAt = Date.now();
+        recoverStalledAudio("声音停顿超过 8 秒");
+      }
     }
   }, 250);
 }
@@ -1393,8 +1610,41 @@ audioEl.addEventListener("loadedmetadata", () => {
 
 audioEl.addEventListener("playing", () => {
   syncPlayButtons(true);
+  clearSwitchingStatus();
+  state.lastAudioProgressAt = Date.now();
+  state.lastAudioTime = audioEl.currentTime || 0;
   startSyncHeartbeat();
   syncActiveSubtitle(audioEl.currentTime || 0, audioEl.duration || 0);
+});
+
+audioEl.addEventListener("waiting", () => {
+  if (!audioEl.paused && state.queue[state.queueIndex]) {
+    setSwitchingStatus("⏳ 网络正在缓冲音频，请稍候...");
+  }
+});
+
+audioEl.addEventListener("stalled", () => {
+  if (!audioEl.paused && state.queue[state.queueIndex] && !state.isRecoveringStall) {
+    setSwitchingStatus("🔄 音频流短暂卡顿，正在自动续接...");
+    const stalledAt = audioEl.currentTime || 0;
+    const reqSnapshot = state.playRequestId;
+    setTimeout(() => {
+      if (
+        reqSnapshot === state.playRequestId &&
+        !audioEl.paused &&
+        !audioEl.ended &&
+        Math.abs((audioEl.currentTime || 0) - stalledAt) < 0.05
+      ) {
+        recoverStalledAudio("音频流中断");
+      }
+    }, 5500);
+  }
+});
+
+audioEl.addEventListener("error", () => {
+  if (state.queue[state.queueIndex] && audioEl.src && !state.isRecoveringStall) {
+    recoverStalledAudio("音频加载出错");
+  }
 });
 
 audioEl.addEventListener("play", () => {
@@ -2352,7 +2602,20 @@ function renderBibleTocGrid() {
             localStorage.setItem("er_bible_state", JSON.stringify(state.bibleState));
             document.getElementById("bible-toc-panel").classList.add("hidden");
             document.getElementById("btn-bible-toc-toggle").textContent = "📑 展开 66 卷目录";
-            loadBibleChapter(state.bibleState.translation, book.id, chNum);
+            setSwitchingStatus(`正在切换圣经：${book.zh} 第 ${chNum} 章...`);
+            const cur = state.queue[state.queueIndex];
+            const wasPlayingBible = !audioEl.paused && cur && cur.type === "bible";
+            if (wasPlayingBible) {
+              ++state.playRequestId;
+              stopAudioImmediately();
+            }
+            loadBibleChapter(state.bibleState.translation, book.id, chNum).then((data) => {
+              if (data) {
+                playBibleCurrent(data);
+              } else {
+                clearSwitchingStatus();
+              }
+            });
           });
         });
       });
@@ -2379,7 +2642,8 @@ async function loadBibleChapter(translation, book, chapter) {
   versesEl.innerHTML = '<div class="loading-box">正在加载现代英语圣经章节...</div>';
   try {
     const data = await apiGet(
-      `/api/bible/chapter?translation=${encodeURIComponent(translation)}&book=${encodeURIComponent(book)}&chapter=${chapter}`
+      `/api/bible/chapter?translation=${encodeURIComponent(translation)}&book=${encodeURIComponent(book)}&chapter=${chapter}`,
+      { cacheTtlMs: 600000 }
     );
     state.currentBibleData = data;
     document.getElementById("bible-title").textContent =
@@ -2430,7 +2694,7 @@ function bibleDataToTracks(data) {
     ];
   }
 
-  const pages = splitTextIntoPages(data.full_text, 2400);
+  const pages = splitTextIntoPages(data.full_text, 1500, 900);
   return pages.map((pageText, idx) => ({
     id: `bible_${data.translation}_${data.book.id}_${data.chapter}_p${idx + 1}`,
     type: "bible",
@@ -2455,31 +2719,61 @@ async function playBibleCurrent(data = state.currentBibleData) {
   await playQueue(bibleDataToTracks(data), 0);
 }
 
-// ==================== Tab 3: English Novels (TOC-First + Precision Millisecond Sync!) ====================
+// ==================== Tab 3: Novels, Biographies & Literature (Bookmarks + TOC + Precision Sync!) ====================
 
-async function playPrecisionSyncedNovelChapter(bookTitle, zhTitle, chapterNum) {
-  showToast(`🎯 正在加载《${zhTitle || bookTitle}》第 ${chapterNum} 章精准同步朗读...`);
+function saveBookProgress(bookKey, zhTitle, chapterNum, pageNum = 1, totalChapters = 0) {
+  const k = (bookKey || "").trim().toLowerCase();
+  if (!k) return;
+  state.bookProgress[k] = {
+    query: bookKey,
+    zhTitle: zhTitle || bookKey,
+    chapter: Math.max(1, parseInt(chapterNum || 1, 10)),
+    page: Math.max(1, parseInt(pageNum || 1, 10)),
+    totalChapters: parseInt(totalChapters || 0, 10),
+    updatedAt: Date.now(),
+  };
+  localStorage.setItem("er_book_progress", JSON.stringify(state.bookProgress));
+  renderCuratedBooksShelf();
+}
+
+function getBookProgress(bookKey) {
+  return state.bookProgress[(bookKey || "").trim().toLowerCase()] || null;
+}
+
+async function playPrecisionSyncedNovelChapter(bookTitle, zhTitle, chapterNum, startPage = 1) {
+  const label = zhTitle || bookTitle;
+  setSwitchingStatus(`正在切换：《${label}》第 ${chapterNum} 章原版文字与语音...`);
+  showToast(`🎯 正在加载《${label}》第 ${chapterNum} 章...`);
   try {
     const res = await apiGet(
-      `/api/books/text?title=${encodeURIComponent(bookTitle)}&chapter=${chapterNum}`
+      `/api/books/text?title=${encodeURIComponent(bookTitle)}&chapter=${chapterNum}`,
+      { cacheTtlMs: 900000 }
     );
     if (!res.found || !res.text) {
+      clearSwitchingStatus();
       showToast("未找到该章原版文字，请试试听真人有声书");
       return;
     }
-    const pages = splitTextIntoPages(res.text, 2400);
+    const pages = splitTextIntoPages(res.text, 1500, 900);
     const tracks = pages.map((pageText, idx) => ({
       id: `novel_sync_${bookTitle.replace(/\W+/g, "_")}_c${chapterNum}_p${idx + 1}`,
-      title: `${zhTitle || res.book_title} · 第 ${chapterNum} 章 (第 ${idx + 1}/${pages.length} 页)`,
+      type: "novel",
+      bookTitle,
+      zhTitle: zhTitle || res.book_title,
+      chapterNum: res.chapter || chapterNum,
+      totalChapters: res.total_chapters || 0,
+      pageNum: idx + 1,
+      title: `${zhTitle || res.book_title} · 第 ${res.chapter || chapterNum} 章 (第 ${idx + 1}/${pages.length} 页)`,
       source: `${res.book_title} · 🎯 毫秒精准同步朗读`,
-      badge: `第${chapterNum}章·P${idx + 1}`,
+      badge: `第${res.chapter || chapterNum}章·P${idx + 1}`,
       text: pageText,
       voice: state.settings.voice || "en-US-AndrewNeural",
     }));
     document.getElementById("book-tracks-modal").classList.add("hidden");
-    await playQueue(tracks, 0);
-    showToast(`🎯 已开启第 ${chapterNum} 章精准同步朗读（共 ${pages.length} 页，自动翻页+毫秒高亮）`, 4000);
+    const startIdx = Math.min(Math.max(0, startPage - 1), tracks.length - 1);
+    await playQueue(tracks, startIdx);
   } catch (err) {
+    clearSwitchingStatus();
     showToast(`加载失败：${err.message}`, 3500);
   }
 }
@@ -2494,10 +2788,10 @@ async function openBookTableOfContents(bookCard) {
   subEl.textContent = "正在加载全书章节目录与免费真人有声书...";
   bodyEl.innerHTML = '<div class="loading-box">正在加载全书目录，请稍候...</div>';
 
-  // Load Gutenberg TOC + LibriVox human tracks in parallel!
+  // Load Gutenberg TOC + LibriVox human tracks in parallel (with client cache for instant re-opening!)
   const [tocRes, lvSearch] = await Promise.allSettled([
-    apiGet(`/api/books/toc?title=${encodeURIComponent(bookCard.query)}`),
-    apiGet(`/api/audiobooks/search?q=${encodeURIComponent(bookCard.query)}`),
+    apiGet(`/api/books/toc?title=${encodeURIComponent(bookCard.query)}`, { cacheTtlMs: 900000 }),
+    apiGet(`/api/audiobooks/search?q=${encodeURIComponent(bookCard.query)}`, { cacheTtlMs: 900000 }),
   ]);
 
   const toc = tocRes.status === "fulfilled" && tocRes.value?.found ? tocRes.value : null;
@@ -2506,13 +2800,14 @@ async function openBookTableOfContents(bookCard) {
   if (lvSearch.status === "fulfilled" && lvSearch.value?.books?.length) {
     lvBook = lvSearch.value.books.find((x) => x.url_rss) || lvSearch.value.books[0];
     try {
-      const tr = await apiGet(`/api/audiobooks/tracks?rss_url=${encodeURIComponent(lvBook.url_rss)}`);
+      const tr = await apiGet(`/api/audiobooks/tracks?rss_url=${encodeURIComponent(lvBook.url_rss)}`, { cacheTtlMs: 900000 });
       lvTracks = tr.tracks || [];
     } catch (e) {}
   }
 
   const lvQueue = lvTracks.map((t) => ({
     id: `lv_${lvBook?.id || "b"}_${t.index}`,
+    type: "novel",
     title: `${bookCard.zh_title} — ${t.title}`,
     source: `LibriVox 真人朗读 · ${bookCard.author || ""}`,
     badge: "真人有声书",
@@ -2520,18 +2815,23 @@ async function openBookTableOfContents(bookCard) {
     audioUrl: t.audio_url,
     isOriginalAudio: true,
     bookTitle: bookCard.query,
+    zhTitle: bookCard.zh_title,
     chapterIndex: t.index,
+    chapterNum: t.index,
   }));
 
+  const savedProg = getBookProgress(bookCard.query);
+
   if (toc && toc.chapters.length) {
-    subEl.textContent = `共 ${toc.total_chapters} 章 · 推荐「🎯 精准同步朗读」（毫秒级逐句高亮+自动翻页），也可任选章节听「🎧 真人有声书」`;
+    subEl.textContent = `共 ${toc.total_chapters} 章${savedProg ? ` · 🔖 上次读到第 ${savedProg.chapter} 章` : ""} · 推荐「🎯 精准同步读」（毫秒高亮+自动翻章），也可听「🎧 真人版」`;
     bodyEl.innerHTML = toc.chapters
       .map((ch, idx) => {
         const hasLv = idx < lvQueue.length;
+        const isLast = savedProg && savedProg.chapter === ch.index;
         return `
-        <div class="track-row">
+        <div class="track-row" style="${isLast ? "border-color:rgba(245,176,65,0.7);background:rgba(245,176,65,0.08)" : ""}">
           <div style="min-width:0;flex:1">
-            <div class="track-row-title">第 ${ch.index} 章 · ${escapeHtml(ch.title)}</div>
+            <div class="track-row-title">${isLast ? "🔖 " : ""}第 ${ch.index} 章 · ${escapeHtml(ch.title)}</div>
             <div class="hint-text" style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${escapeHtml(ch.preview || "")}</div>
           </div>
           <div class="bar-actions" style="flex:0 0 auto">
@@ -2561,58 +2861,130 @@ async function openBookTableOfContents(bookCard) {
   }
 }
 
+function renderCuratedBooksShelf() {
+  const books = state.curatedBooks || [];
+  const grid = document.getElementById("curated-books-grid");
+  const indexEl = document.getElementById("curated-books-index");
+  const contShelf = document.getElementById("books-continue-shelf");
+  const contList = document.getElementById("books-continue-list");
+  if (!grid || !books.length) return;
+
+  // 1. Render "🔖 最近在读" quick-resume strip for rotating across multiple books!
+  const recentEntries = Object.values(state.bookProgress || {})
+    .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))
+    .slice(0, 6);
+  if (contShelf && contList) {
+    if (recentEntries.length) {
+      contShelf.classList.remove("hidden");
+      contList.innerHTML = recentEntries
+        .map(
+          (p, i) =>
+            `<button class="chip continue-pill" data-resume-idx="${i}">▶ ${escapeHtml(p.zhTitle)} · 第${p.chapter}章${p.page > 1 ? `P${p.page}` : ""}</button>`
+        )
+        .join("");
+      contList.querySelectorAll("[data-resume-idx]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const p = recentEntries[parseInt(btn.dataset.resumeIdx, 10)];
+          if (p) playPrecisionSyncedNovelChapter(p.query, p.zhTitle, p.chapter, p.page || 1);
+        });
+      });
+    } else {
+      contShelf.classList.add("hidden");
+    }
+  }
+
+  // 2. Filter by selected category group
+  const filtered =
+    state.bookGroupFilter === "all"
+      ? books
+      : books.filter((b) => (b.group || "american_novels") === state.bookGroupFilter);
+
+  // 3. Render scannable quick directory index of ALL visible books at the top
+  if (indexEl) {
+    indexEl.innerHTML = filtered
+      .map((b, i) => {
+        const prog = getBookProgress(b.query);
+        const shortName = b.zh_title.replace(/（.*?）/g, "");
+        return `<button class="book-index-pill ${prog ? "in-progress" : ""}" data-bidx="${i}" title="点击直接打开《${escapeHtml(b.zh_title)}》目录">${i + 1}. ${escapeHtml(shortName)}${prog ? ` · 第${prog.chapter}章` : ""}</button>`;
+      })
+      .join("");
+    indexEl.querySelectorAll("[data-bidx]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const b = filtered[parseInt(btn.dataset.bidx, 10)];
+        if (b) openBookTableOfContents(b);
+      });
+    });
+  }
+
+  // 4. Render detailed cards with 1-tap Start/Resume + Full TOC
+  grid.innerHTML = filtered
+    .map((b, idx) => {
+      const prog = getBookProgress(b.query);
+      const startBtnLabel = prog ? `▶ 接着读第 ${prog.chapter} 章` : "▶ 直接读第 1 章";
+      return `
+      <article class="item-card">
+        <div>
+          <div class="item-meta">
+            <span class="tag amber">${escapeHtml(b.category)}</span>
+            <span>${escapeHtml(b.author)}</span>
+          </div>
+          <h3 class="item-title" style="margin-top:8px">${escapeHtml(b.zh_title)}</h3>
+          <p class="hint-text">${escapeHtml(b.en_title)}</p>
+          ${prog ? `<div class="book-progress-badge">🔖 已读到第 ${prog.chapter} 章${prog.totalChapters ? ` / 共 ${prog.totalChapters} 章` : ""}</div>` : ""}
+          <p class="item-desc" style="margin-top:6px">${escapeHtml(b.note)}</p>
+        </div>
+        <div class="item-actions">
+          <button class="btn-primary small" data-curbook-quick="${idx}">${startBtnLabel}</button>
+          <button class="btn-accent small" data-curbook-toc="${idx}">📑 目录选章</button>
+          <button class="btn-ghost small" data-curbook-lv="${idx}">🎧 真人版</button>
+        </div>
+      </article>`;
+    })
+    .join("");
+
+  grid.querySelectorAll("[data-curbook-quick]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const b = filtered[parseInt(btn.dataset.curbookQuick, 10)];
+      if (!b) return;
+      const prog = getBookProgress(b.query);
+      playPrecisionSyncedNovelChapter(b.query, b.zh_title, prog ? prog.chapter : 1, prog ? prog.page : 1);
+    });
+  });
+
+  grid.querySelectorAll("[data-curbook-toc]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      openBookTableOfContents(filtered[parseInt(btn.dataset.curbookToc, 10)]);
+    });
+  });
+
+  grid.querySelectorAll("[data-curbook-lv]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const b = filtered[parseInt(btn.dataset.curbookLv, 10)];
+      btn.disabled = true;
+      btn.textContent = "检索中...";
+      try {
+        const res = await apiGet(`/api/audiobooks/search?q=${encodeURIComponent(b.query)}`, { cacheTtlMs: 900000 });
+        if (res.books && res.books.length) {
+          const best = res.books.find((x) => x.url_rss) || res.books[0];
+          await openAudiobookTracks(best);
+        } else {
+          showToast("LibriVox 暂时未返回该书，可点「目录选章」精准同步读");
+        }
+      } catch (err) {
+        showToast(`查询失败：${err.message}`, 3500);
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "🎧 真人版";
+      }
+    });
+  });
+}
+
 async function initCuratedBooks() {
   const grid = document.getElementById("curated-books-grid");
   try {
-    const books = await apiGet("/api/audiobooks/curated");
-    grid.innerHTML = books
-      .map(
-        (b, idx) => `
-        <article class="item-card">
-          <div>
-            <div class="item-meta">
-              <span class="tag amber">${escapeHtml(b.category)}</span>
-              <span>${escapeHtml(b.author)}</span>
-            </div>
-            <h3 class="item-title" style="margin-top:8px">${escapeHtml(b.zh_title)}</h3>
-            <p class="hint-text">${escapeHtml(b.en_title)}</p>
-            <p class="item-desc" style="margin-top:6px">${escapeHtml(b.note)}</p>
-          </div>
-          <div class="item-actions">
-            <button class="btn-primary small" data-curbook-toc="${idx}">📑 打开目录选章</button>
-            <button class="btn-ghost small" data-curbook-lv="${idx}">🎧 真人音频列表</button>
-          </div>
-        </article>`
-      )
-      .join("");
-
-    grid.querySelectorAll("[data-curbook-toc]").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        openBookTableOfContents(books[parseInt(btn.dataset.curbookToc, 10)]);
-      });
-    });
-
-    grid.querySelectorAll("[data-curbook-lv]").forEach((btn) => {
-      btn.addEventListener("click", async () => {
-        const b = books[parseInt(btn.dataset.curbookLv, 10)];
-        btn.disabled = true;
-        btn.textContent = "检索中...";
-        try {
-          const res = await apiGet(`/api/audiobooks/search?q=${encodeURIComponent(b.query)}`);
-          if (res.books && res.books.length) {
-            const best = res.books.find((x) => x.url_rss) || res.books[0];
-            await openAudiobookTracks(best);
-          } else {
-            showToast("LibriVox 暂时未返回该书，可试试手动搜索");
-          }
-        } catch (err) {
-          showToast(`查询失败：${err.message}`, 3500);
-        } finally {
-          btn.disabled = false;
-          btn.textContent = "🎧 真人音频列表";
-        }
-      });
-    });
+    state.curatedBooks = await apiGet("/api/audiobooks/curated", { cacheTtlMs: 900000 });
+    renderCuratedBooksShelf();
   } catch (err) {
     grid.innerHTML = `<div class="empty-box">书单加载失败：${escapeHtml(err.message)}</div>`;
   }
@@ -3269,6 +3641,8 @@ function bindEvents() {
   const switchBibleChapterAndMaybePlay = async (translation, book, chapter) => {
     const cur = state.queue[state.queueIndex];
     const wasPlayingBible = !audioEl.paused && cur && cur.type === "bible";
+    const bookObj = state.bibleBooks.find((x) => x.id === book);
+    setSwitchingStatus(`正在切换圣经：${bookObj ? bookObj.zh : book} 第 ${chapter} 章...`);
     if (wasPlayingBible) {
       ++state.playRequestId;
       stopAudioImmediately();
@@ -3276,6 +3650,8 @@ function bindEvents() {
     const data = await loadBibleChapter(translation, book, chapter);
     if (data && wasPlayingBible) {
       await playBibleCurrent(data);
+    } else {
+      clearSwitchingStatus();
     }
   };
 
@@ -3370,6 +3746,16 @@ function bindEvents() {
       btn.disabled = false;
       btn.textContent = "🌙 AI 睡前现代故事版";
     }
+  });
+
+  // Novels & Biographies category group filter chips
+  document.querySelectorAll("#book-group-chips .chip").forEach((c) => {
+    c.addEventListener("click", () => {
+      document.querySelectorAll("#book-group-chips .chip").forEach((x) => x.classList.remove("active"));
+      c.classList.add("active");
+      state.bookGroupFilter = c.dataset.bgroup || "all";
+      renderCuratedBooksShelf();
+    });
   });
 
   // Novels sub-tabs

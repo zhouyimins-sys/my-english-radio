@@ -606,7 +606,7 @@ async def _generate_tts_file(text: str, voice: str, rate: str) -> Path:
                     rate=rate,
                     connector=connector,
                 )
-                await communicate.save(str(tmp_path))
+                await asyncio.wait_for(communicate.save(str(tmp_path)), timeout=18.0)
                 if tmp_path.exists() and tmp_path.stat().st_size > 0:
                     tmp_path.replace(out_path)
                     last_exc = None
@@ -615,7 +615,7 @@ async def _generate_tts_file(text: str, voice: str, rate: str) -> Path:
                 last_exc = exc
                 if tmp_path.exists():
                     tmp_path.unlink(missing_ok=True)
-                await asyncio.sleep(0.5 * (attempt + 1))
+                await asyncio.sleep(0.35 * (attempt + 1))
             finally:
                 await connector.close()
         if last_exc is not None:
@@ -649,39 +649,43 @@ async def _generate_tts_timed(text: str, voice: str, rate: str) -> tuple[bytes, 
     for attempt in range(3):
         connector = aiohttp.TCPConnector(family=socket.AF_INET)
         try:
-            communicate = edge_tts.Communicate(
-                clean_text,
-                voice=voice,
-                rate=rate,
-                boundary="SentenceBoundary",
-                connector=connector,
-            )
-            audio_chunks: list[bytes] = []
-            segments: list[dict[str, Any]] = []
-            async for chunk in communicate.stream():
-                ctype = chunk.get("type")
-                if ctype == "audio":
-                    audio_chunks.append(chunk["data"])
-                elif ctype == "SentenceBoundary":
-                    offset = chunk.get("offset", 0)
-                    dur = chunk.get("duration", 0)
-                    seg_text = (chunk.get("text") or "").strip()
-                    if seg_text:
-                        segments.append(
-                            {
-                                "start": round(offset / 10_000_000, 3),
-                                "end": round((offset + dur) / 10_000_000, 3),
-                                "text": seg_text,
-                            }
-                        )
-            audio_bytes = b"".join(audio_chunks)
+            async def _collect_stream() -> tuple[bytes, list[dict[str, Any]]]:
+                communicate = edge_tts.Communicate(
+                    clean_text,
+                    voice=voice,
+                    rate=rate,
+                    boundary="SentenceBoundary",
+                    connector=connector,
+                )
+                audio_chunks: list[bytes] = []
+                segments: list[dict[str, Any]] = []
+                async for chunk in communicate.stream():
+                    ctype = chunk.get("type")
+                    if ctype == "audio":
+                        audio_chunks.append(chunk["data"])
+                    elif ctype == "SentenceBoundary":
+                        offset = chunk.get("offset", 0)
+                        dur = chunk.get("duration", 0)
+                        seg_text = (chunk.get("text") or "").strip()
+                        if seg_text:
+                            segments.append(
+                                {
+                                    "start": round(offset / 10_000_000, 3),
+                                    "end": round((offset + dur) / 10_000_000, 3),
+                                    "text": seg_text,
+                                }
+                            )
+                return b"".join(audio_chunks), segments
+
+            # Hard per-attempt timeout so a stalled Edge TTS WebSocket never freezes playback for 60s!
+            audio_bytes, segments = await asyncio.wait_for(_collect_stream(), timeout=16.0)
             if audio_bytes:
                 res = (audio_bytes, segments)
                 cache_set(cache_key, res, ttl=1800)
                 return res
         except Exception as exc:
             last_exc = exc
-            await asyncio.sleep(0.5 * (attempt + 1))
+            await asyncio.sleep(0.35 * (attempt + 1))
         finally:
             await connector.close()
 
@@ -1165,8 +1169,16 @@ def _local_fallback_command(msg: str) -> dict[str, Any]:
         ("汤姆叔叔", "Uncle Tom's Cabin"), ("uncle tom", "Uncle Tom's Cabin"),
         ("野性的呼唤", "Call of the Wild"), ("巴比特", "Babbitt"),
         ("纯真年代", "Age of Innocence"), ("哈克贝利", "Adventures of Huckleberry Finn"),
+        ("小妇人", "Little Women"), ("little women", "Little Women"),
+        ("汤姆索亚", "Tom Sawyer"), ("汤姆·索亚", "Tom Sawyer"), ("tom sawyer", "Tom Sawyer"),
+        ("傲慢与偏见", "Pride and Prejudice"), ("pride", "Pride and Prejudice"),
+        ("金银岛", "Treasure Island"), ("treasure island", "Treasure Island"),
+        ("八十天", "Around the World in Eighty Days"), ("环游地球", "Around the World in Eighty Days"),
+        ("鲁滨逊", "Robinson Crusoe"), ("robinson", "Robinson Crusoe"),
         ("福尔摩斯", "Adventures of Sherlock Holmes"), ("富兰克林", "Autobiography of Benjamin Franklin"),
-        ("海伦", "The Story of My Life"), ("林肯", "Life of Abraham Lincoln"),
+        ("海伦", "The Story of My Life"), ("三天光明", "The Story of My Life"),
+        ("奴役", "Up from Slavery"), ("华盛顿自传", "Up from Slavery"),
+        ("林肯", "Abraham Lincoln"), ("世界简史", "Short History of the World"),
     ]
     for kw, bq in book_map:
         if kw in low:
@@ -1632,14 +1644,20 @@ KNOWN_GUTENBERG_IDS: dict[str, tuple[int, str]] = {
     "babbitt": (1156, "Babbitt"),
     "age of innocence": (541, "The Age of Innocence"),
     "huckleberry finn": (76, "Adventures of Huckleberry Finn"),
+    "little women": (514, "Little Women"),
+    "tom sawyer": (74, "The Adventures of Tom Sawyer"),
     "sherlock holmes": (1661, "The Adventures of Sherlock Holmes"),
+    "pride and prejudice": (1342, "Pride and Prejudice"),
+    "treasure island": (120, "Treasure Island"),
+    "around the world in eighty days": (103, "Around the World in Eighty Days"),
+    "robinson crusoe": (521, "Robinson Crusoe"),
     "benjamin franklin": (20203, "The Autobiography of Benjamin Franklin"),
     "short history of the world": (35461, "A Short History of the World"),
     "frederick douglass": (23, "Narrative of the Life of Frederick Douglass"),
     "story of my life": (2397, "The Story of My Life"),
-    "treasure island": (120, "Treasure Island"),
+    "up from slavery": (2376, "Up from Slavery"),
     "art of war": (132, "The Art of War"),
-    "abraham lincoln": (6812, "Abraham Lincoln"),
+    "abraham lincoln": (6812, "The Life of Abraham Lincoln"),
 }
 
 
