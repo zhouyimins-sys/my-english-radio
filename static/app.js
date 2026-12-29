@@ -1321,12 +1321,17 @@ function stopAudioImmediately() {
   syncPlayButtons(false);
 }
 
-function prefetchNextQueueTrack(ahead = 2) {
-  // Pre-synthesize the next 2 pages in background RAM so page flips have ZERO wait & never stall!
+async function prefetchNextQueueTrack(ahead = 2) {
+  // Sequentially pre-synthesize the next 2 pages in background RAM so we don't burst Edge TTS concurrency
+  // while STILL keeping upcoming pages 100% ready for instant zero-gap page flips!
+  const reqSnapshot = state.playRequestId;
   for (let offset = 1; offset <= ahead; offset++) {
+    if (reqSnapshot !== state.playRequestId) return;
     const next = state.queue[state.queueIndex + offset];
-    if (!next || next.audioUrl || next.cachedUrl || next._resolvePromise || !next.text) continue;
-    resolveTrackAudioUrl(next).catch(() => {});
+    if (!next || next.audioUrl || next.cachedUrl || !next.text) continue;
+    try {
+      await resolveTrackAudioUrl(next);
+    } catch (e) {}
   }
 }
 

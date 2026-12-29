@@ -577,18 +577,110 @@ class TTSRequest(BaseModel):
 
 
 def _make_tts_connector() -> aiohttp.TCPConnector:
-    # On Vercel Linux, Happy Eyeballs (0.2s) races ALL resolved IPs so a dead/slow Bing edge IP never stalls for 10s!
+    # On Vercel Linux, Happy Eyeballs (0.2s) races ALL resolved IPs so a dead/slow Bing edge IP never stalls!
     # On local Windows, keep AF_INET to avoid local IPv6 WinError 64 while still racing multiple IPv4 addresses.
     if os.environ.get("VERCEL"):
         return aiohttp.TCPConnector(happy_eyeballs_delay=0.2, ttl_dns_cache=300)
     return aiohttp.TCPConnector(family=socket.AF_INET, happy_eyeballs_delay=0.2, ttl_dns_cache=300)
 
 
+async def _single_tts_worker(
+    clean_text: str,
+    voice: str,
+    rate: str,
+    with_boundaries: bool,
+) -> tuple[bytes, list[dict[str, Any]]]:
+    connector = _make_tts_connector()
+    try:
+        communicate = edge_tts.Communicate(
+            clean_text,
+            voice=voice,
+            rate=rate,
+            boundary="SentenceBoundary" if with_boundaries else "SentenceBoundary",
+            connector=connector,
+            connect_timeout=3,
+            receive_timeout=7,
+            max_retries=0,
+        )
+        audio_chunks: list[bytes] = []
+        segments: list[dict[str, Any]] = []
+        async for chunk in communicate.stream():
+            ctype = chunk.get("type")
+            if ctype == "audio":
+                audio_chunks.append(chunk["data"])
+            elif with_boundaries and ctype == "SentenceBoundary":
+                offset = chunk.get("offset", 0)
+                dur = chunk.get("duration", 0)
+                seg_text = (chunk.get("text") or "").strip()
+                if seg_text:
+                    segments.append(
+                        {
+                            "start": round(offset / 10_000_000, 3),
+                            "end": round((offset + dur) / 10_000_000, 3),
+                            "text": seg_text,
+                        }
+                    )
+        audio_bytes = b"".join(audio_chunks)
+        if not audio_bytes:
+            raise RuntimeError("Empty audio returned")
+        return audio_bytes, segments
+    finally:
+        await connector.close()
+
+
+async def _hedged_tts_call(
+    clean_text: str,
+    voice: str,
+    rate: str,
+    with_boundaries: bool = True,
+) -> tuple[bytes, list[dict[str, Any]]]:
+    """Hedged parallel racing: launches worker 1 immediately, hedges with worker 2 at 2.2s and worker 3 at 4.8s.
+    Eliminates Microsoft Edge TTS 12s silent mid-stream stalls on cloud IPs!"""
+    tasks: set[asyncio.Task] = set()
+    last_exc: Exception | None = None
+
+    def _spawn() -> asyncio.Task:
+        t = asyncio.create_task(
+            asyncio.wait_for(_single_tts_worker(clean_text, voice, rate, with_boundaries), timeout=9.0)
+        )
+        tasks.add(t)
+        return t
+
+    # Launch up to 4 staggered workers (0s, 2.2s, 4.8s, 7.5s) — first valid result wins immediately!
+    hedge_delays = [2.2, 2.6, 2.7]
+    hedge_idx = 0
+    _spawn()
+
+    try:
+        while tasks or hedge_idx < len(hedge_delays):
+            if not tasks and hedge_idx < len(hedge_delays):
+                hedge_idx += 1
+                _spawn()
+            wait_sec = hedge_delays[hedge_idx] if hedge_idx < len(hedge_delays) else 10.0
+            done, pending = await asyncio.wait(tasks, timeout=wait_sec, return_when=asyncio.FIRST_COMPLETED)
+            for d in done:
+                tasks.discard(d)
+                try:
+                    return d.result()
+                except Exception as exc:
+                    last_exc = exc
+            if not done and hedge_idx < len(hedge_delays):
+                hedge_idx += 1
+                _spawn()
+    finally:
+        for t in tasks:
+            if not t.done():
+                t.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+    raise HTTPException(status_code=502, detail=f"TTS generation failed: {last_exc}")
+
+
 async def _generate_tts_file(text: str, voice: str, rate: str) -> Path:
     clean_text = re.sub(r"\s+", " ", text).strip()
     if not clean_text:
         raise HTTPException(status_code=400, detail="Text is empty")
-    # Cap length cleanly so generation stays responsive
     if len(clean_text) > 12000:
         clean_text = clean_text[:12000]
 
@@ -603,42 +695,16 @@ async def _generate_tts_file(text: str, voice: str, rate: str) -> Path:
     out_path = TTS_CACHE_DIR / f"{digest}.mp3"
 
     if not out_path.exists() or out_path.stat().st_size == 0:
+        audio_bytes, _ = await _hedged_tts_call(clean_text, voice, rate, with_boundaries=False)
         tmp_path = TTS_CACHE_DIR / f"{digest}.tmp.mp3"
-        last_exc: Exception | None = None
-        for attempt in range(3):
-            connector = _make_tts_connector()
-            try:
-                communicate = edge_tts.Communicate(
-                    clean_text,
-                    voice=voice,
-                    rate=rate,
-                    connector=connector,
-                    connect_timeout=3,
-                    receive_timeout=12,
-                    max_retries=2,
-                    retry_delay=0.2,
-                )
-                await asyncio.wait_for(communicate.save(str(tmp_path)), timeout=14.0)
-                if tmp_path.exists() and tmp_path.stat().st_size > 0:
-                    tmp_path.replace(out_path)
-                    last_exc = None
-                    break
-            except Exception as exc:
-                last_exc = exc
-                if tmp_path.exists():
-                    tmp_path.unlink(missing_ok=True)
-                await asyncio.sleep(0.25 * (attempt + 1))
-            finally:
-                await connector.close()
-        if last_exc is not None:
-            raise HTTPException(status_code=502, detail=f"TTS generation failed: {last_exc}")
+        tmp_path.write_bytes(audio_bytes)
+        tmp_path.replace(out_path)
 
     return out_path
 
 
 async def _generate_tts_timed(text: str, voice: str, rate: str) -> tuple[bytes, list[dict[str, Any]]]:
     """Synthesize natural neural MP3 AND capture exact millisecond SentenceBoundary timestamps."""
-    # Preserve paragraph breaks so Edge TTS pauses naturally between verses/paragraphs instead of rushing
     clean_text = re.sub(r"[ \t]+", " ", text).strip()
     clean_text = re.sub(r"\n{3,}", "\n\n", clean_text)
     if not clean_text:
@@ -657,55 +723,9 @@ async def _generate_tts_timed(text: str, voice: str, rate: str) -> tuple[bytes, 
     if cached:
         return cached
 
-    last_exc: Exception | None = None
-    for attempt in range(3):
-        connector = _make_tts_connector()
-        try:
-            async def _collect_stream() -> tuple[bytes, list[dict[str, Any]]]:
-                communicate = edge_tts.Communicate(
-                    clean_text,
-                    voice=voice,
-                    rate=rate,
-                    boundary="SentenceBoundary",
-                    connector=connector,
-                    connect_timeout=3,
-                    receive_timeout=12,
-                    max_retries=2,
-                    retry_delay=0.2,
-                )
-                audio_chunks: list[bytes] = []
-                segments: list[dict[str, Any]] = []
-                async for chunk in communicate.stream():
-                    ctype = chunk.get("type")
-                    if ctype == "audio":
-                        audio_chunks.append(chunk["data"])
-                    elif ctype == "SentenceBoundary":
-                        offset = chunk.get("offset", 0)
-                        dur = chunk.get("duration", 0)
-                        seg_text = (chunk.get("text") or "").strip()
-                        if seg_text:
-                            segments.append(
-                                {
-                                    "start": round(offset / 10_000_000, 3),
-                                    "end": round((offset + dur) / 10_000_000, 3),
-                                    "text": seg_text,
-                                }
-                            )
-                return b"".join(audio_chunks), segments
-
-            # Fast per-attempt timeout with Happy Eyeballs multi-IP racing so dead Bing IPs never stall playback!
-            audio_bytes, segments = await asyncio.wait_for(_collect_stream(), timeout=14.0)
-            if audio_bytes:
-                res = (audio_bytes, segments)
-                cache_set(cache_key, res, ttl=1800)
-                return res
-        except Exception as exc:
-            last_exc = exc
-            await asyncio.sleep(0.25 * (attempt + 1))
-        finally:
-            await connector.close()
-
-    raise HTTPException(status_code=502, detail=f"TTS timed generation failed: {last_exc}")
+    res = await _hedged_tts_call(clean_text, voice, rate, with_boundaries=True)
+    cache_set(cache_key, res, ttl=1800)
+    return res
 
 
 async def _generate_tts_bytes(text: str, voice: str, rate: str) -> bytes:
