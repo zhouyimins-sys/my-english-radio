@@ -576,6 +576,14 @@ class TTSRequest(BaseModel):
     rate: str = "+0%"
 
 
+def _make_tts_connector() -> aiohttp.TCPConnector:
+    # On Vercel Linux, Happy Eyeballs (0.2s) races ALL resolved IPs so a dead/slow Bing edge IP never stalls for 10s!
+    # On local Windows, keep AF_INET to avoid local IPv6 WinError 64 while still racing multiple IPv4 addresses.
+    if os.environ.get("VERCEL"):
+        return aiohttp.TCPConnector(happy_eyeballs_delay=0.2, ttl_dns_cache=300)
+    return aiohttp.TCPConnector(family=socket.AF_INET, happy_eyeballs_delay=0.2, ttl_dns_cache=300)
+
+
 async def _generate_tts_file(text: str, voice: str, rate: str) -> Path:
     clean_text = re.sub(r"\s+", " ", text).strip()
     if not clean_text:
@@ -598,15 +606,19 @@ async def _generate_tts_file(text: str, voice: str, rate: str) -> Path:
         tmp_path = TTS_CACHE_DIR / f"{digest}.tmp.mp3"
         last_exc: Exception | None = None
         for attempt in range(3):
-            connector = aiohttp.TCPConnector(family=socket.AF_INET)
+            connector = _make_tts_connector()
             try:
                 communicate = edge_tts.Communicate(
                     clean_text,
                     voice=voice,
                     rate=rate,
                     connector=connector,
+                    connect_timeout=3,
+                    receive_timeout=12,
+                    max_retries=2,
+                    retry_delay=0.2,
                 )
-                await asyncio.wait_for(communicate.save(str(tmp_path)), timeout=18.0)
+                await asyncio.wait_for(communicate.save(str(tmp_path)), timeout=14.0)
                 if tmp_path.exists() and tmp_path.stat().st_size > 0:
                     tmp_path.replace(out_path)
                     last_exc = None
@@ -615,7 +627,7 @@ async def _generate_tts_file(text: str, voice: str, rate: str) -> Path:
                 last_exc = exc
                 if tmp_path.exists():
                     tmp_path.unlink(missing_ok=True)
-                await asyncio.sleep(0.35 * (attempt + 1))
+                await asyncio.sleep(0.25 * (attempt + 1))
             finally:
                 await connector.close()
         if last_exc is not None:
@@ -647,7 +659,7 @@ async def _generate_tts_timed(text: str, voice: str, rate: str) -> tuple[bytes, 
 
     last_exc: Exception | None = None
     for attempt in range(3):
-        connector = aiohttp.TCPConnector(family=socket.AF_INET)
+        connector = _make_tts_connector()
         try:
             async def _collect_stream() -> tuple[bytes, list[dict[str, Any]]]:
                 communicate = edge_tts.Communicate(
@@ -656,6 +668,10 @@ async def _generate_tts_timed(text: str, voice: str, rate: str) -> tuple[bytes, 
                     rate=rate,
                     boundary="SentenceBoundary",
                     connector=connector,
+                    connect_timeout=3,
+                    receive_timeout=12,
+                    max_retries=2,
+                    retry_delay=0.2,
                 )
                 audio_chunks: list[bytes] = []
                 segments: list[dict[str, Any]] = []
@@ -677,15 +693,15 @@ async def _generate_tts_timed(text: str, voice: str, rate: str) -> tuple[bytes, 
                             )
                 return b"".join(audio_chunks), segments
 
-            # Hard per-attempt timeout so a stalled Edge TTS WebSocket never freezes playback for 60s!
-            audio_bytes, segments = await asyncio.wait_for(_collect_stream(), timeout=16.0)
+            # Fast per-attempt timeout with Happy Eyeballs multi-IP racing so dead Bing IPs never stall playback!
+            audio_bytes, segments = await asyncio.wait_for(_collect_stream(), timeout=14.0)
             if audio_bytes:
                 res = (audio_bytes, segments)
                 cache_set(cache_key, res, ttl=1800)
                 return res
         except Exception as exc:
             last_exc = exc
-            await asyncio.sleep(0.35 * (attempt + 1))
+            await asyncio.sleep(0.25 * (attempt + 1))
         finally:
             await connector.close()
 
@@ -1663,10 +1679,16 @@ KNOWN_GUTENBERG_IDS: dict[str, tuple[int, str]] = {
 
 def _split_gutenberg_chapters(raw_txt: str) -> list[str]:
     """Split a Project Gutenberg book into REAL chapters, skipping Table of Contents & front matter."""
-    # Try explicit CHAPTER / BOOK / PART / ADVENTURE headers first
+    word_nums = (
+        r"(?:ONE|TWO|THREE|FOUR|FIVE|SIX|SEVEN|EIGHT|NINE|TEN|ELEVEN|TWELVE|THIRTEEN|FOURTEEN|"
+        r"FIFTEEN|SIXTEEN|SEVENTEEN|EIGHTEEN|NINETEEN|TWENTY|THIRTY|FORTY|FIFTY|SIXTY|SEVENTY|EIGHTY|NINETY)"
+        r"(?:-[A-Z]+)?"
+    )
+    # Try explicit CHAPTER / BOOK / PART / ADVENTURE headers (numeric, Roman, OR spelled-out words like CHAPTER ONE!)
     parts = re.split(
-        r"\n(?=\s*(?:CHAPTER|Chapter|BOOK|PART|ADVENTURE|Adventure)\s+[IVXLCDM0-9]+(?:[\.\s:\-—]|$))",
+        rf"\n(?=\s*(?:CHAPTER|Chapter|BOOK|PART|ADVENTURE|Adventure)\s+(?:[IVXLCDM0-9]+|{word_nums})(?:[\.\s:\-—]|$))",
         raw_txt,
+        flags=re.IGNORECASE,
     )
     real_chapters = [p.strip() for p in parts if len(p.strip()) >= 1200]
     # Drop leading front-matter/title-page/TOC block if chapter 2 starts with CHAPTER/BOOK/PART
