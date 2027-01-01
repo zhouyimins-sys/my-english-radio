@@ -24,14 +24,14 @@
       </div>
     </div>
     <div class="header-actions">
-      <button id="btn-bedtime-radio" class="pill-btn accent" title="一键编排今晚新闻+圣经连播，自动开启屏幕常亮和入睡检测">
-        🌙 睡前连播
+      <button id="btn-bedtime-radio" class="pill-btn accent" title="一键进入稳定睡前模式：连播今晚新闻+圣经，精准 30 分钟定时停播（不开麦、不被20分钟检测打断）">
+        🌙 稳定睡前连播
       </button>
       <button id="btn-wake-lock" class="pill-btn" title="播放或看字幕时保持 iPhone/iPad/电脑屏幕不黑屏">
         ☀️ 屏幕常亮: 自动
       </button>
-      <button id="btn-sleep-guard" class="pill-btn" title="20分钟无动静自动压低音量，20秒内说话就继续播，睡着无声则淡出停播并允许黑屏">
-        😴 入睡检测: 关
+      <button id="btn-sleep-guard" class="pill-btn" title="可选功能：20分钟无操作弹出询问框，无人回应则自动停播（稳定睡前连播默认不启用）">
+        ⏰ 无操作询问: 关
       </button>
       <button id="btn-settings" class="pill-btn" title="设置并测试 Google API Key 与声音">
         <span id="ai-status-dot" class="status-dot"></span> ⚙️ 设置
@@ -58,18 +58,18 @@
       <div class="director-top">
         <div class="director-title">
           <strong>🤖 AI 电台对话助手</strong>
-          <span class="hint-text">开启免提后随时叫「电台」或「小英」控台，和家人说话不误触发</span>
+          <span class="hint-text">开启前台语音控制后叫「小英」或「你好小英」控台（电脑端最佳；iPhone 锁屏请用耳机按键或 Siri）</span>
         </div>
         <div class="bar-actions">
-          <button id="btn-handsfree-wake" class="btn-accent small" title="开启后一直待命，叫「电台」或「小英」+指令即可全程免手触控">
-            👂 免提常开: 关
+          <button id="btn-handsfree-wake" class="btn-accent small" title="前台连续语音控制（实验功能）：叫「小英」或「你好小英」+指令，执行完后9秒内可连续追问">
+            🎙️ 前台语音控制: 关
           </button>
           <button id="btn-test-ai-quick" class="btn-ghost small" title="测试 Google API Key 是否正常">🧪 检测 AI</button>
         </div>
       </div>
 
       <div id="handsfree-banner" class="context-pill hidden" style="margin-top:0;margin-bottom:10px">
-        <span id="handsfree-status-text">🟢 免提待命中：叫「电台」或「小英」+指令（如“电台，音量小点 / 切到路加福音第三章 / 五分钟后关机 / 暂停”），普通聊天不误触发</span>
+        <span id="handsfree-status-text">⏳ 正在启动前台语音监听...</span>
       </div>
 
       <div class="director-composer">
@@ -118,7 +118,8 @@
       </div>
       <div id="switch-loading-bar" class="switch-loading-bar hidden">
         <span class="pulse-dot"></span>
-        <span id="switch-loading-text">正在切换节目...</span>
+        <span id="switch-loading-text" style="flex:1">正在切换节目...</span>
+        <button id="btn-tap-resume-audio" class="btn-accent small hidden" type="button">▶ 点一下继续播放</button>
       </div>
       <div id="lr-status" class="hint-text hidden" style="margin-top:6px;color:#fbbf24"></div>
       <div class="lr-pager-bar">
@@ -480,10 +481,20 @@
     <section id="tab-offline" class="tab-panel">
       <div class="section-bar">
         <div>
-          <h2>✈️ 离线收听包（机场 / 飞机 / 高速无网也能听）</h2>
-          <p class="hint-text">出发前在新闻、圣经或有声书里点「离线缓存」，音频和英文字幕就会存进本机，没网照常播放。</p>
+          <h2>✈️ 离线收听包（整章音频 + 精准同步字幕 · 支持 iPhone 拖拽进度）</h2>
+          <p class="hint-text">支持在圣经/小说里一键整章离线缓存，也支持导入 Windows 电脑提前批量生成的 .erpack.json 零延迟离线有声书包！</p>
         </div>
-        <button id="btn-clear-offline" class="btn-ghost small">🗑️ 清空缓存</button>
+        <div class="bar-actions">
+          <label class="btn-accent small file-btn" title="导入用家里 Windows 电脑工具提前生成的整章离线有声书包">
+            📦 导入电脑预生成包
+            <input type="file" id="offline-pack-file" accept=".json,.erpack.json" hidden />
+          </label>
+          <button id="btn-clear-offline" class="btn-ghost small">🗑️ 清空缓存</button>
+        </div>
+      </div>
+      <div id="offline-progress-bar" class="switch-loading-bar hidden" style="margin-bottom:12px">
+        <span class="pulse-dot"></span>
+        <span id="offline-progress-text">正在离线保存...</span>
       </div>
       <div id="offline-list" class="card-grid"></div>
     </section>
@@ -613,10 +624,10 @@
       </div>
       <div class="form-stack">
         <label class="field">
-          <span>Google AI Studio 免费 API Key（仅保存在你自己的手机/电脑浏览器里）</span>
+          <span>Google AI Studio 免费 API Key（仅保存在本机浏览器，且仅在调用 AI 对话/查词时发送）</span>
           <input type="password" id="setting-gemini-key" placeholder="AIzaSy..." autocomplete="off" />
           <small class="hint-text">
-            免费获取：打开 <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener">aistudio.google.com/apikey</a> → 登录 Google → 点「Create API key」复制粘贴到这里。
+            隐私说明：你的 AI 语音/文字提问会发送至 Google Gemini 处理，请勿输入银行卡号、密码或敏感医疗证件号。免费获取：<a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener">aistudio.google.com/apikey</a>
           </small>
         </label>
 
@@ -656,7 +667,10 @@
           <span>🎙️ 入睡检测开启全程麦克风声响监测（翻身/说话自动重置 20 分钟；注：部分蓝牙音箱持续开麦可能会降低音质，默认仅在 20 分钟后降音量时开麦听你回应）</span>
         </label>
 
-        <button id="btn-save-settings" class="btn-primary">保存设置</button>
+        <div class="bar-actions" style="justify-content:space-between;margin-top:6px">
+          <button id="btn-export-diag" class="btn-ghost small" type="button" title="导出最近 350 条播放事件与卡顿诊断日志（不含任何密码或隐私文本）">📋 导出播放诊断日志 (JSON)</button>
+          <button id="btn-save-settings" class="btn-primary">保存设置</button>
+        </div>
       </div>
     </div>
   </div>
@@ -664,6 +678,6 @@
   <!-- Toast notification -->
   <div id="toast" class="toast hidden"></div>
 
-  <script src="/static/app.js"></script>
+  <script type="module" src="/static/app.js"></script>
 </body>
 </html>

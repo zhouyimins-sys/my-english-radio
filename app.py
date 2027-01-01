@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+from collections import OrderedDict, deque
 import hashlib
 import html
 import json
@@ -46,22 +47,90 @@ CACHE_DIR = Path(os.environ.get("CACHE_DIR", _default_cache))
 TTS_CACHE_DIR = CACHE_DIR / "tts"
 TTS_CACHE_DIR.mkdir(parents=True, exist_ok=True)
 
-app = FastAPI(title="My English Radio & Coach", version="1.0.0")
+app = FastAPI(title="My English Radio & Coach", version="2.0.0")
+ALLOWED_CORS_ORIGINS = [
+    "https://my-english-radio-wangs3.vercel.app",
+    "http://localhost:8765",
+    "http://127.0.0.1:8765",
+]
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_origins=ALLOWED_CORS_ORIGINS,
+    allow_origin_regex=r"^https://my-english-radio(?:-[a-z0-9-]+)?\.vercel\.app$",
+    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_headers=["Content-Type", "X-Gemini-Key", "Range"],
 )
 
-# Simple in-memory TTL cache for feeds / API lookups
-_MEM_CACHE: dict[str, tuple[float, Any]] = {}
+
+class BoundedTTLCache:
+    """LRU + TTL cache with active eviction and a strict total byte budget to prevent Serverless OOM."""
+
+    def __init__(self, max_items: int = 120, max_bytes: int = 16 * 1024 * 1024) -> None:
+        self._store: OrderedDict[str, tuple[float, int, Any]] = OrderedDict()
+        self._max_items = max_items
+        self._max_bytes = max_bytes
+        self._total_bytes = 0
+
+    @staticmethod
+    def _estimate_size(value: Any) -> int:
+        if isinstance(value, (bytes, bytearray)):
+            return len(value)
+        if isinstance(value, str):
+            return len(value.encode("utf-8", errors="ignore"))
+        if isinstance(value, dict):
+            return sum(len(str(k)) + BoundedTTLCache._estimate_size(v) for k, v in value.items())
+        if isinstance(value, (list, tuple)):
+            return sum(BoundedTTLCache._estimate_size(v) for v in value)
+        return 64
+
+    def _evict_expired(self, now: float) -> None:
+        expired = [k for k, (exp, _, _) in self._store.items() if exp <= now]
+        for k in expired:
+            _, sz, _ = self._store.pop(k)
+            self._total_bytes = max(0, self._total_bytes - sz)
+
+    def get(self, key: str) -> Any | None:
+        now = time.time()
+        entry = self._store.get(key)
+        if not entry:
+            return None
+        exp, sz, val = entry
+        if exp <= now:
+            self._store.pop(key, None)
+            self._total_bytes = max(0, self._total_bytes - sz)
+            return None
+        self._store.move_to_end(key)
+        return val
+
+    def set(self, key: str, value: Any, ttl: int = 900) -> None:
+        now = time.time()
+        self._evict_expired(now)
+        sz = self._estimate_size(value)
+        if sz > self._max_bytes // 2:
+            # Never let a single giant payload blow the serverless memory budget
+            return
+        if key in self._store:
+            _, old_sz, _ = self._store.pop(key)
+            self._total_bytes = max(0, self._total_bytes - old_sz)
+        while self._store and (len(self._store) >= self._max_items or self._total_bytes + sz > self._max_bytes):
+            _, ev_sz, _ = self._store.popitem(last=False)
+            self._total_bytes = max(0, self._total_bytes - ev_sz)
+        self._store[key] = (now + ttl, sz, value)
+        self._total_bytes += sz
+
+
+_MEM_CACHE = BoundedTTLCache(max_items=120, max_bytes=16 * 1024 * 1024)
+_RATE_LIMIT_BUCKETS: dict[str, deque[float]] = {}
+_INFLIGHT_TTS: dict[str, asyncio.Task] = {}
+
 HTTP_HEADERS = {
-    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) EnglishRadio/1.0"
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) EnglishRadio/2.0"
 }
 
+# Tight allowlist — removed generic shared CDNs (cloudfront.net / akamaized.net) to prevent open bandwidth relay!
 ALLOWED_PROXY_DOMAINS = (
     "helloao.org",
+    "openbible.com",
     "archive.org",
     "librivox.org",
     "npr.org",
@@ -89,8 +158,6 @@ ALLOWED_PROXY_DOMAINS = (
     "mgln.ai",
     "prxu.org",
     "streamguys1.com",
-    "akamaized.net",
-    "cloudfront.net",
     "traffic.libsyn.com",
     "dts.podtrac.com",
     "open.live.bbc.co.uk",
@@ -99,15 +166,45 @@ ALLOWED_PROXY_DOMAINS = (
 )
 
 
+def _check_rate_limit(request: Request, bucket: str, max_calls: int, window_sec: int = 60) -> None:
+    fwd = (request.headers.get("x-forwarded-for") or "").split(",")[0].strip()
+    ip = fwd or (request.client.host if request.client else "unknown")
+    key = f"{bucket}:{ip}"
+    now = time.time()
+    q = _RATE_LIMIT_BUCKETS.get(key)
+    if q is None:
+        if len(_RATE_LIMIT_BUCKETS) > 1000:
+            _RATE_LIMIT_BUCKETS.clear()
+        q = deque()
+        _RATE_LIMIT_BUCKETS[key] = q
+    while q and now - q[0] > window_sec:
+        q.popleft()
+    if len(q) >= max_calls:
+        raise HTTPException(status_code=429, detail="请求过于频繁，请稍候几秒再试")
+    q.append(now)
+
+
+def _enforce_same_origin_for_server_key(request: Request, header_key: str | None) -> None:
+    """Block third-party websites from freeloading on the server-side GEMINI_API_KEY."""
+    if header_key and len(re.sub(r"\s+", "", header_key)) >= 10:
+        return
+    origin = (request.headers.get("origin") or "").strip().lower()
+    if not origin:
+        return
+    allowed = (
+        origin.startswith("https://my-english-radio")
+        and origin.endswith(".vercel.app")
+    ) or origin.startswith("http://localhost") or origin.startswith("http://127.0.0.1")
+    if not allowed:
+        raise HTTPException(status_code=403, detail="Cross-origin access to server AI key is forbidden")
+
+
 def cache_get(key: str) -> Any | None:
-    entry = _MEM_CACHE.get(key)
-    if entry and entry[0] > time.time():
-        return entry[1]
-    return None
+    return _MEM_CACHE.get(key)
 
 
 def cache_set(key: str, value: Any, ttl: int = 900) -> None:
-    _MEM_CACHE[key] = (time.time() + ttl, value)
+    _MEM_CACHE.set(key, value, ttl=ttl)
 
 
 def clean_html(raw: str | None) -> str:
@@ -376,7 +473,9 @@ async def get_bible_chapter(
     audio_links = {
         k: v for k, v in raw_audio_links.items() if isinstance(v, str) and v.startswith("http")
     }
-    # If user picked WEB/ENGWEBP (which may lack studio audio), also grab BSB studio human audio links cleanly
+    audio_translation = translation
+    audio_matches_text = bool(audio_links)
+    # If user picked WEB/ENGWEBP (which lacks studio human audio), expose BSB links transparently with audio_matches_text=False
     if not audio_links and translation != "BSB":
         try:
             bsb_data = await fetch_json(f"https://bible.helloao.org/api/BSB/{book}/{chapter}.json", timeout=10.0)
@@ -384,6 +483,9 @@ async def get_bible_chapter(
             audio_links = {
                 k: v for k, v in bsb_links.items() if isinstance(v, str) and v.startswith("http")
             }
+            if audio_links:
+                audio_translation = "BSB"
+                audio_matches_text = False
         except Exception:
             pass
 
@@ -394,6 +496,8 @@ async def get_bible_chapter(
         "verses": verses,
         "full_text": full_text,
         "audio_links": audio_links,
+        "audio_translation": audio_translation,
+        "audio_matches_text": audio_matches_text,
         "next_chapter": chapter + 1 if chapter < book_meta["chapters"] else None,
         "prev_chapter": chapter - 1 if chapter > 1 else None,
     }
@@ -483,7 +587,8 @@ async def search_audiobooks(q: str = Query(..., min_length=2)) -> dict[str, Any]
 @app.get("/api/audiobooks/tracks")
 async def get_audiobook_tracks(rss_url: str = Query(...)) -> dict[str, Any]:
     parsed_url = urlparse(rss_url)
-    if parsed_url.scheme not in ("http", "https") or "librivox.org" not in (parsed_url.hostname or ""):
+    host = (parsed_url.hostname or "").lower()
+    if parsed_url.scheme not in ("http", "https") or not (host == "librivox.org" or host.endswith(".librivox.org")):
         raise HTTPException(status_code=400, detail="Only LibriVox RSS URLs are allowed")
 
     cache_key = f"librivox_tracks:{rss_url}"
@@ -596,11 +701,12 @@ async def _single_tts_worker(
             clean_text,
             voice=voice,
             rate=rate,
-            boundary="SentenceBoundary" if with_boundaries else "SentenceBoundary",
+            boundary="SentenceBoundary",
             connector=connector,
-            connect_timeout=3,
-            receive_timeout=7,
-            max_retries=0,
+            connect_timeout=4,
+            receive_timeout=10,
+            max_retries=2,
+            retry_delay=0.35,
         )
         audio_chunks: list[bytes] = []
         segments: list[dict[str, Any]] = []
@@ -634,83 +740,85 @@ async def _hedged_tts_call(
     rate: str,
     with_boundaries: bool = True,
 ) -> tuple[bytes, list[dict[str, Any]]]:
-    """Hedged parallel racing: launches worker 1 immediately, hedges with worker 2 at 2.2s and worker 3 at 4.8s.
-    Eliminates Microsoft Edge TTS 12s silent mid-stream stalls on cloud IPs!"""
-    tasks: set[asyncio.Task] = set()
-    last_exc: Exception | None = None
+    """Safe TTS runner: in-flight dedup + primary worker + at most ONE delayed hedge (max 2 workers)
+    with automatic fallback voice if the primary Microsoft voice returns 1006 ConnectionClosedBeforeAudio."""
+    dedup_key = hashlib.sha256(f"{voice}|{rate}|{with_boundaries}|{clean_text}".encode("utf-8")).hexdigest()[:24]
+    existing = _INFLIGHT_TTS.get(dedup_key)
+    if existing and not existing.done():
+        return await asyncio.shield(existing)
 
-    def _spawn() -> asyncio.Task:
-        t = asyncio.create_task(
-            asyncio.wait_for(_single_tts_worker(clean_text, voice, rate, with_boundaries), timeout=9.0)
-        )
-        tasks.add(t)
-        return t
+    fallback_voice = "en-US-AvaNeural" if voice != "en-US-AvaNeural" else "en-US-AndrewNeural"
 
-    # Launch up to 4 staggered workers (0s, 2.2s, 4.8s, 7.5s) — first valid result wins immediately!
-    hedge_delays = [2.2, 2.6, 2.7]
-    hedge_idx = 0
-    _spawn()
+    async def _run() -> tuple[bytes, list[dict[str, Any]]]:
+        tasks: set[asyncio.Task] = set()
+        last_exc: Exception | None = None
 
+        def _spawn(v: str) -> asyncio.Task:
+            t = asyncio.create_task(
+                asyncio.wait_for(_single_tts_worker(clean_text, v, rate, with_boundaries), timeout=14.0)
+            )
+            tasks.add(t)
+            return t
+
+        _spawn(voice)
+        hedged = False
+        try:
+            while tasks:
+                wait_sec = 3.5 if not hedged else 15.0
+                done, _ = await asyncio.wait(tasks, timeout=wait_sec, return_when=asyncio.FIRST_COMPLETED)
+                for d in done:
+                    tasks.discard(d)
+                    try:
+                        return d.result()
+                    except Exception as exc:
+                        last_exc = exc
+                if not hedged:
+                    hedged = True
+                    # Always hedge with a different natural American voice so a flaky Microsoft voice node never blocks playback!
+                    _spawn(fallback_voice)
+        finally:
+            for t in tasks:
+                if not t.done():
+                    t.cancel()
+            if tasks:
+                await asyncio.gather(*tasks, return_exceptions=True)
+
+        err_msg = f"{type(last_exc).__name__}: {last_exc}" if last_exc else "unknown error"
+        raise HTTPException(status_code=502, detail=f"TTS generation failed: {err_msg}")
+
+    outer = asyncio.create_task(_run())
+    _INFLIGHT_TTS[dedup_key] = outer
     try:
-        while tasks or hedge_idx < len(hedge_delays):
-            if not tasks and hedge_idx < len(hedge_delays):
-                hedge_idx += 1
-                _spawn()
-            wait_sec = hedge_delays[hedge_idx] if hedge_idx < len(hedge_delays) else 10.0
-            done, pending = await asyncio.wait(tasks, timeout=wait_sec, return_when=asyncio.FIRST_COMPLETED)
-            for d in done:
-                tasks.discard(d)
-                try:
-                    return d.result()
-                except Exception as exc:
-                    last_exc = exc
-            if not done and hedge_idx < len(hedge_delays):
-                hedge_idx += 1
-                _spawn()
+        return await asyncio.shield(outer)
     finally:
-        for t in tasks:
-            if not t.done():
-                t.cancel()
-        if tasks:
-            await asyncio.gather(*tasks, return_exceptions=True)
-
-    raise HTTPException(status_code=502, detail=f"TTS generation failed: {last_exc}")
+        if _INFLIGHT_TTS.get(dedup_key) is outer:
+            _INFLIGHT_TTS.pop(dedup_key, None)
 
 
-async def _generate_tts_file(text: str, voice: str, rate: str) -> Path:
+async def _generate_tts_bytes(text: str, voice: str, rate: str) -> bytes:
     clean_text = re.sub(r"\s+", " ", text).strip()
-    if not clean_text:
-        raise HTTPException(status_code=400, detail="Text is empty")
-    if len(clean_text) > 12000:
-        clean_text = clean_text[:12000]
-
-    valid_voices = {v["id"] for v in VOICES}
-    if voice not in valid_voices:
-        voice = "en-US-AndrewNeural"
-
-    if not re.match(r"^[+-]\d{1,2}%$", rate):
-        rate = "+0%"
-
-    digest = hashlib.sha256(f"{voice}|{rate}|{clean_text}".encode("utf-8")).hexdigest()[:24]
-    out_path = TTS_CACHE_DIR / f"{digest}.mp3"
-
-    if not out_path.exists() or out_path.stat().st_size == 0:
-        audio_bytes, _ = await _hedged_tts_call(clean_text, voice, rate, with_boundaries=False)
-        tmp_path = TTS_CACHE_DIR / f"{digest}.tmp.mp3"
-        tmp_path.write_bytes(audio_bytes)
-        tmp_path.replace(out_path)
-
-    return out_path
-
-
-async def _generate_tts_timed(text: str, voice: str, rate: str) -> tuple[bytes, list[dict[str, Any]]]:
-    """Synthesize natural neural MP3 AND capture exact millisecond SentenceBoundary timestamps."""
-    clean_text = re.sub(r"[ \t]+", " ", text).strip()
-    clean_text = re.sub(r"\n{3,}", "\n\n", clean_text)
     if not clean_text:
         raise HTTPException(status_code=400, detail="Text is empty")
     if len(clean_text) > 5000:
         clean_text = clean_text[:5000]
+    valid_voices = {v["id"] for v in VOICES}
+    if voice not in valid_voices:
+        voice = "en-US-AndrewNeural"
+    if not re.match(r"^[+-]\d{1,2}%$", rate):
+        rate = "+0%"
+    audio_bytes, _ = await _hedged_tts_call(clean_text, voice, rate, with_boundaries=False)
+    return audio_bytes
+
+
+async def _generate_tts_timed(text: str, voice: str, rate: str) -> tuple[bytes, list[dict[str, Any]]]:
+    """Synthesize natural neural MP3 AND capture exact millisecond SentenceBoundary timestamps.
+    Does NOT hoard raw MP3 bytes in serverless RAM — relies on client RAM/Cache Storage instead!"""
+    clean_text = re.sub(r"[ \t]+", " ", text).strip()
+    clean_text = re.sub(r"\n{3,}", "\n\n", clean_text)
+    if not clean_text:
+        raise HTTPException(status_code=400, detail="Text is empty")
+    if len(clean_text) > 3500:
+        clean_text = clean_text[:3500]
 
     valid_voices = {v["id"] for v in VOICES}
     if voice not in valid_voices:
@@ -718,29 +826,12 @@ async def _generate_tts_timed(text: str, voice: str, rate: str) -> tuple[bytes, 
     if not re.match(r"^[+-]\d{1,2}%$", rate):
         rate = "+0%"
 
-    cache_key = f"tts_timed:{hashlib.sha256(f'{voice}|{rate}|{clean_text}'.encode()).hexdigest()[:24]}"
-    cached = cache_get(cache_key)
-    if cached:
-        return cached
-
-    res = await _hedged_tts_call(clean_text, voice, rate, with_boundaries=True)
-    cache_set(cache_key, res, ttl=1800)
-    return res
-
-
-async def _generate_tts_bytes(text: str, voice: str, rate: str) -> bytes:
-    path = await _generate_tts_file(text, voice, rate)
-    return path.read_bytes()
-
-
-@app.post("/api/tts")
-async def create_tts(req: TTSRequest) -> dict[str, str]:
-    path = await _generate_tts_file(req.text, req.voice, req.rate)
-    return {"audio_url": f"/api/tts/file/{path.name}", "filename": path.name}
+    return await _hedged_tts_call(clean_text, voice, rate, with_boundaries=True)
 
 
 @app.post("/api/tts/raw")
-async def create_tts_raw(req: TTSRequest) -> Response:
+async def create_tts_raw(req: TTSRequest, request: Request) -> Response:
+    _check_rate_limit(request, "tts", max_calls=30, window_sec=60)
     audio_bytes = await _generate_tts_bytes(req.text, req.voice, req.rate)
     return Response(
         content=audio_bytes,
@@ -750,27 +841,13 @@ async def create_tts_raw(req: TTSRequest) -> Response:
 
 
 @app.post("/api/tts/timed")
-async def create_tts_timed(req: TTSRequest) -> dict[str, Any]:
+async def create_tts_timed(req: TTSRequest, request: Request) -> dict[str, Any]:
+    _check_rate_limit(request, "tts", max_calls=30, window_sec=60)
     audio_bytes, segments = await _generate_tts_timed(req.text, req.voice, req.rate)
     return {
         "audio_base64": base64.b64encode(audio_bytes).decode("ascii"),
         "segments": segments,
     }
-
-
-@app.get("/api/tts/file/{filename}")
-async def serve_tts_file(filename: str) -> FileResponse:
-    if not re.match(r"^[a-f0-9]{24}\.mp3$", filename):
-        raise HTTPException(status_code=400, detail="Invalid filename")
-    path = TTS_CACHE_DIR / filename
-    if not path.exists():
-        raise HTTPException(status_code=404, detail="Audio file not found")
-    # FileResponse natively supports HTTP Range requests (206 Partial Content) required by iPhone Safari!
-    return FileResponse(
-        path=path,
-        media_type="audio/mpeg",
-        headers={"Cache-Control": "public, max-age=604800"},
-    )
 
 
 # ---------------------------------------------------------------------------
@@ -787,37 +864,60 @@ def _is_allowed_audio_url(url: str) -> bool:
 
 @app.get("/api/proxy-audio")
 async def proxy_audio(request: Request, url: str = Query(...)) -> StreamingResponse:
+    _check_rate_limit(request, "proxy", max_calls=20, window_sec=60)
     if not _is_allowed_audio_url(url):
         raise HTTPException(status_code=403, detail="Audio domain is not in allowlist")
 
     req_headers = dict(HTTP_HEADERS)
+    req_headers["Accept-Encoding"] = "identity"
     if "range" in request.headers:
         req_headers["Range"] = request.headers["range"]
 
-    client = httpx.AsyncClient(headers=req_headers, follow_redirects=True, timeout=30.0)
+    client = httpx.AsyncClient(headers=req_headers, follow_redirects=True, timeout=25.0)
     try:
         upstream = await client.send(client.build_request("GET", url), stream=True)
     except Exception as exc:
         await client.aclose()
         raise HTTPException(status_code=502, detail=f"Upstream audio fetch failed: {exc}")
 
-    if upstream.status_code >= 400:
+    # Re-verify final destination host after redirects to prevent SSRF redirect bypass!
+    final_url = str(upstream.url)
+    if not _is_allowed_audio_url(final_url):
         await upstream.aclose()
         await client.aclose()
-        raise HTTPException(status_code=upstream.status_code, detail="Upstream audio unavailable")
+        raise HTTPException(status_code=403, detail="Redirected audio host is not in allowlist")
+
+    if upstream.status_code >= 400:
+        status = upstream.status_code
+        await upstream.aclose()
+        await client.aclose()
+        raise HTTPException(status_code=status, detail="Upstream audio unavailable")
+
+    ct = (upstream.headers.get("content-type") or "audio/mpeg").split(";")[0].strip().lower()
+    if not (ct.startswith("audio/") or ct == "application/octet-stream"):
+        await upstream.aclose()
+        await client.aclose()
+        raise HTTPException(status_code=415, detail="Upstream resource is not an audio stream")
 
     resp_headers = {
-        "Content-Type": upstream.headers.get("content-type", "audio/mpeg"),
-        "Accept-Ranges": "bytes",
+        "Content-Type": ct if ct.startswith("audio/") else "audio/mpeg",
         "Cache-Control": "public, max-age=86400",
     }
+    if upstream.headers.get("accept-ranges"):
+        resp_headers["Accept-Ranges"] = upstream.headers["accept-ranges"]
     for h in ("content-length", "content-range"):
-        if h in upstream.headers:
+        if h in upstream.headers and not upstream.headers.get("content-encoding"):
             resp_headers[h.title()] = upstream.headers[h]
 
+    max_proxy_bytes = 35 * 1024 * 1024
+
     async def stream_gen():
+        sent = 0
         try:
             async for chunk in upstream.aiter_bytes(chunk_size=65536):
+                sent += len(chunk)
+                if sent > max_proxy_bytes:
+                    break
                 yield chunk
         finally:
             await upstream.aclose()
@@ -975,10 +1075,11 @@ async def _discover_gemini_models(api_key: str) -> tuple[list[str], str]:
     discovered: list[str] = []
     probe_note = ""
     try:
-        async with _make_async_client(timeout=8.0) as client:
+        async with _make_async_client(timeout=6.0) as client:
             resp = await client.get(
                 "https://generativelanguage.googleapis.com/v1beta/models",
-                params={"key": api_key.strip(), "pageSize": 100},
+                params={"pageSize": 100},
+                headers={"x-goog-api-key": api_key.strip()},
             )
             if resp.status_code == 200:
                 models = resp.json().get("models") or []
@@ -1039,11 +1140,19 @@ async def _call_gemini(
     if probe_note:
         errors.append(probe_note)
 
-    async with _make_async_client(timeout=18.0) as client:
-        for model in models:
+    deadline = time.monotonic() + 21.0
+    async with _make_async_client(timeout=14.0) as client:
+        for model in models[:2]:
+            remaining = deadline - time.monotonic()
+            if remaining <= 2.0:
+                errors.append("total_deadline_exceeded")
+                break
             url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
             try:
-                resp = await client.post(url, params={"key": key}, json=body)
+                resp = await asyncio.wait_for(
+                    client.post(url, headers={"x-goog-api-key": key}, json=body),
+                    timeout=min(14.0, remaining),
+                )
             except Exception as exc:
                 errors.append(f"{model}: {type(exc).__name__}: {exc}")
                 continue
@@ -1083,7 +1192,9 @@ class ChatRequest(BaseModel):
 
 
 @app.post("/api/ai/test")
-async def ai_test_key(x_gemini_key: str | None = Header(default=None)) -> dict[str, Any]:
+async def ai_test_key(request: Request, x_gemini_key: str | None = Header(default=None)) -> dict[str, Any]:
+    _enforce_same_origin_for_server_key(request, x_gemini_key)
+    _check_rate_limit(request, "ai_test", max_calls=12, window_sec=60)
     try:
         raw, model = await _call_gemini(
             x_gemini_key or "",
@@ -1265,8 +1376,13 @@ def _local_fallback_command(msg: str) -> dict[str, Any]:
 @app.post("/api/ai/command")
 async def ai_command(
     req: CommandRequest,
+    request: Request,
     x_gemini_key: str | None = Header(default=None),
 ) -> dict[str, Any]:
+    _enforce_same_origin_for_server_key(request, x_gemini_key)
+    _check_rate_limit(request, "ai_cmd", max_calls=25, window_sec=60)
+    if req.audio_base64 and len(req.audio_base64) > 3_500_000:
+        raise HTTPException(status_code=413, detail="语音文件过大，请简短一点再试")
     effective_key = _resolve_gemini_key(x_gemini_key)
     # If no Gemini API key, use fast built-in intent matcher for text commands
     if len(effective_key) < 10:
@@ -1350,8 +1466,13 @@ async def ai_command(
 @app.post("/api/ai/chat")
 async def ai_chat(
     req: ChatRequest,
+    request: Request,
     x_gemini_key: str | None = Header(default=None),
 ) -> dict[str, Any]:
+    _enforce_same_origin_for_server_key(request, x_gemini_key)
+    _check_rate_limit(request, "ai_chat", max_calls=20, window_sec=60)
+    if req.audio_base64 and len(req.audio_base64) > 3_500_000:
+        raise HTTPException(status_code=413, detail="语音文件过大，请简短一点再试")
     scenario = next((s for s in DAILY_SCENARIOS if s["id"] == req.scenario_id), DAILY_SCENARIOS[0])
 
     sys_prompt = (
@@ -1432,8 +1553,11 @@ class RewriteRequest(BaseModel):
 @app.post("/api/ai/rewrite")
 async def ai_rewrite(
     req: RewriteRequest,
+    request: Request,
     x_gemini_key: str | None = Header(default=None),
 ) -> dict[str, Any]:
+    _enforce_same_origin_for_server_key(request, x_gemini_key)
+    _check_rate_limit(request, "ai_rewrite", max_calls=12, window_sec=60)
     if req.mode == "bedtime_story":
         instruction = (
             "Retell the following Bible passage or story as a calm, warm, easy-to-follow modern American English bedtime story "
@@ -1469,9 +1593,12 @@ class TranscribeRequest(BaseModel):
 @app.post("/api/ai/transcribe")
 async def ai_transcribe_audio(
     req: TranscribeRequest,
+    request: Request,
     x_gemini_key: str | None = Header(default=None),
 ) -> dict[str, Any]:
     """Generate timestamped English subtitles for free podcast / news MP3 streams using Gemini."""
+    _enforce_same_origin_for_server_key(request, x_gemini_key)
+    _check_rate_limit(request, "ai_transcribe", max_calls=8, window_sec=60)
     if not _is_allowed_audio_url(req.audio_url):
         raise HTTPException(status_code=403, detail="该音频地址不在允许列表内")
     effective_key = _resolve_gemini_key(x_gemini_key)
@@ -1564,9 +1691,12 @@ class AlignRequest(BaseModel):
 @app.post("/api/ai/align")
 async def ai_align_audio_blocks(
     req: AlignRequest,
+    request: Request,
     x_gemini_key: str | None = Header(default=None),
 ) -> dict[str, Any]:
     """Align an existing text block list (e.g. official Bible verses) to exact start timestamps in a human MP3."""
+    _enforce_same_origin_for_server_key(request, x_gemini_key)
+    _check_rate_limit(request, "ai_align", max_calls=10, window_sec=60)
     if not _is_allowed_audio_url(req.audio_url):
         raise HTTPException(status_code=403, detail="该音频地址不在允许列表内")
     effective_key = _resolve_gemini_key(x_gemini_key)
@@ -1575,7 +1705,8 @@ async def ai_align_audio_blocks(
     if not req.blocks or len(req.blocks) > 120:
         raise HTTPException(status_code=400, detail="文本段数超出对齐范围")
 
-    cache_key = f"align_v1:{hashlib.md5((req.audio_url + '|' + str(len(req.blocks))).encode()).hexdigest()[:16]}"
+    blocks_hash = hashlib.sha256("\n".join(req.blocks).encode("utf-8")).hexdigest()[:16]
+    cache_key = f"align_v2:{hashlib.sha256((req.audio_url + '|' + blocks_hash).encode()).hexdigest()[:20]}"
     cached = cache_get(cache_key)
     if cached:
         return cached

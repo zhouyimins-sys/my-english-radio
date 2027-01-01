@@ -1,6 +1,46 @@
-/* My English Radio & Coach — Frontend Controller (v2: AI Director, Live Text, Bilingual Vocab Notebook) */
+/* My English Radio & Coach — Modular ES Frontend Controller (v3: P0+P1+P2 Complete Upgrade) */
 
-const OFFLINE_CACHE_NAME = "english-radio-offline-audio-v1";
+import {
+  logDiag,
+  markSwitchStart,
+  markTrackEnded,
+  markPlayingStarted,
+  markUnexpectedInterruption,
+  exportDiagnosticsJson,
+} from "./modules/diagnostics.js";
+import {
+  apiGet as modApiGet,
+  apiPost as modApiPost,
+  fetchWithFullTimeout,
+  buildApiHeaders,
+} from "./modules/api.js";
+import {
+  detectIOS,
+  playerMachine,
+  createManagedObjectUrl,
+  revokeManagedObjectUrl,
+  revokeTrackResources,
+  pruneQueueObjectUrls,
+  beginPlaybackIntent,
+  invalidatePlaybackSession,
+  isSessionActive,
+  grantVisibilityGrace,
+  speakWordSafe,
+} from "./modules/player.js";
+import {
+  WAKE_WORD_REGEX,
+  tryInstantLocalControl,
+  disposeMediaStream,
+  voiceMachine,
+} from "./modules/voice.js";
+import {
+  OFFLINE_CACHE_NAME,
+  loadOfflineBundles,
+  deleteOfflineBundle,
+  clearAllOfflineBundles,
+  cacheTracksBundle,
+  importPcOfflinePack,
+} from "./modules/offline.js";
 
 const state = {
   settings: {
@@ -106,104 +146,58 @@ function renderInteractiveEnglish(text = "") {
   return safe.replace(/\b([A-Za-z][A-Za-z'-]{1,})\b/g, '<span class="tap-word">$1</span>');
 }
 
-function apiHeaders(extra = {}) {
-  const h = { ...extra };
-  if (state.settings.geminiKey) {
-    h["X-Gemini-Key"] = state.settings.geminiKey;
-  }
-  return h;
+function apiHeaders(url = "", extra = {}) {
+  return buildApiHeaders(url, state.settings.geminiKey, extra);
 }
 
-async function fetchWithTimeout(url, options = {}, timeoutMs = 24000) {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
-  try {
-    return await fetch(url, { ...options, signal: controller.signal });
-  } catch (err) {
-    if (err && err.name === "AbortError") {
-      throw new Error("网络响应超时，正在自动重试...");
-    }
-    throw err;
-  } finally {
-    clearTimeout(timer);
-  }
+async function apiGet(url, opts = {}) {
+  return modApiGet(url, state.settings.geminiKey, opts);
 }
 
-async function apiGet(url, { cacheTtlMs = 0, timeoutMs = 22000 } = {}) {
-  if (cacheTtlMs > 0) {
-    const hit = state.apiCache.get(url);
-    if (hit && Date.now() - hit.ts < cacheTtlMs) return hit.data;
-  }
-  const resp = await fetchWithTimeout(url, { headers: apiHeaders() }, timeoutMs);
-  if (!resp.ok) {
-    const err = await resp.json().catch(() => ({ detail: `HTTP ${resp.status}` }));
-    throw new Error(err.detail || `HTTP ${resp.status}`);
-  }
-  const data = await resp.json();
-  if (cacheTtlMs > 0) {
-    state.apiCache.set(url, { ts: Date.now(), data });
-  }
-  return data;
+async function apiPost(url, body, opts = {}) {
+  return modApiPost(url, body, state.settings.geminiKey, opts);
 }
 
-async function apiPost(url, body, { timeoutMs = 26000 } = {}) {
-  const resp = await fetchWithTimeout(
-    url,
-    {
-      method: "POST",
-      headers: apiHeaders({ "Content-Type": "application/json" }),
-      body: JSON.stringify(body),
-    },
-    timeoutMs
-  );
-  if (!resp.ok) {
-    const err = await resp.json().catch(() => ({ detail: `HTTP ${resp.status}` }));
-    throw new Error(err.detail || `HTTP ${resp.status}`);
-  }
-  return resp.json();
-}
-
-function setSwitchingStatus(msg) {
+function setSwitchingStatus(msg, { showResumeBtn = false } = {}) {
   const bar = document.getElementById("switch-loading-bar");
   const txt = document.getElementById("switch-loading-text");
+  const resumeBtn = document.getElementById("btn-tap-resume-audio");
   const panel = document.getElementById("live-reader-panel");
   if (panel) panel.classList.remove("hidden");
   if (bar && txt) {
     txt.textContent = msg;
     bar.classList.remove("hidden");
   }
+  if (resumeBtn) resumeBtn.classList.toggle("hidden", !showResumeBtn);
   const miniMeta = document.getElementById("mini-meta");
-  if (miniMeta) miniMeta.textContent = `⏳ ${msg}`;
+  if (miniMeta) miniMeta.textContent = showResumeBtn ? `▶ ${msg}` : `⏳ ${msg}`;
 }
 
 function clearSwitchingStatus() {
   const bar = document.getElementById("switch-loading-bar");
+  const resumeBtn = document.getElementById("btn-tap-resume-audio");
   if (bar) bar.classList.add("hidden");
+  if (resumeBtn) resumeBtn.classList.add("hidden");
 }
 
 function speedToEdgeRate() {
   return "+0%";
 }
 
-async function fetchTtsBlob(text, voice) {
-  const resp = await fetchWithTimeout(
+async function fetchTtsBlob(text, voice, signal = null) {
+  return fetchWithFullTimeout(
     "/api/tts/raw",
     {
       method: "POST",
-      headers: apiHeaders({ "Content-Type": "application/json" }),
+      headers: buildApiHeaders("/api/tts/raw", state.settings.geminiKey, { "Content-Type": "application/json" }),
       body: JSON.stringify({
         text,
         voice: voice || state.settings.voice,
         rate: speedToEdgeRate(),
       }),
     },
-    24000
+    { timeoutMs: 24000, mode: "blob", externalSignal: signal }
   );
-  if (!resp.ok) {
-    const err = await resp.json().catch(() => ({ detail: `HTTP ${resp.status}` }));
-    throw new Error(err.detail || `TTS 失败 HTTP ${resp.status}`);
-  }
-  return resp.blob();
 }
 
 function base64ToAudioBlob(b64, mime = "audio/mpeg") {
@@ -237,7 +231,7 @@ function splitTextIntoPages(text, maxChars = 1500, firstPageChars = 900) {
   return pages.length ? pages : [clean.slice(0, maxChars)];
 }
 
-async function fetchTtsTimed(text, voice) {
+async function fetchTtsTimed(text, voice, signal = null) {
   let lastErr = null;
   for (let attempt = 1; attempt <= 2; attempt++) {
     try {
@@ -248,11 +242,12 @@ async function fetchTtsTimed(text, voice) {
           voice: voice || state.settings.voice,
           rate: speedToEdgeRate(),
         },
-        { timeoutMs: 22000 }
+        { timeoutMs: 24000, signal }
       );
       const blob = base64ToAudioBlob(data.audio_base64, "audio/mpeg");
       return { blob, segments: data.segments || [] };
     } catch (err) {
+      if (err && err.name === "AbortError") throw err;
       lastErr = err;
       if (attempt < 2) {
         await new Promise((r) => setTimeout(r, 450));
@@ -262,21 +257,24 @@ async function fetchTtsTimed(text, voice) {
   throw lastErr || new Error("语音合成超时，请重试");
 }
 
-async function resolveTrackAudioUrl(track) {
+async function resolveTrackAudioUrl(track, signal = null) {
   if (track.cachedUrl) return track.cachedUrl;
   if (track.audioUrl) return track.audioUrl;
-  // Deduplicate concurrent prefetch & playback requests so we never fire duplicate TTS calls!
   if (track._resolvePromise) return track._resolvePromise;
   const spoken = track.ttsText || track.text;
   if (!spoken) throw new Error("该条目没有可朗读的文本");
-  track._resolvePromise = fetchTtsTimed(spoken, track.voice || state.settings.voice)
+  track._resolvePromise = fetchTtsTimed(spoken, track.voice || state.settings.voice, signal)
     .then(({ blob, segments }) => {
+      if (track._objectUrl) revokeManagedObjectUrl(track._objectUrl);
+      const objUrl = createManagedObjectUrl(blob);
       track._blob = blob;
-      track.audioUrl = URL.createObjectURL(blob);
+      track._objectUrl = objUrl;
+      track.audioUrl = objUrl;
       if (segments.length) {
         track.segments = segments;
+        track.segmentKind = "tts_native";
       }
-      return track.audioUrl;
+      return objUrl;
     })
     .catch((err) => {
       track._resolvePromise = null;
@@ -286,12 +284,7 @@ async function resolveTrackAudioUrl(track) {
 }
 
 async function speakWordAloud(word) {
-  if (!word) return;
-  try {
-    const blob = await fetchTtsBlob(word, "en-US-AvaNeural");
-    const quickAudio = new Audio(URL.createObjectURL(blob));
-    quickAudio.play().catch(() => {});
-  } catch (e) {}
+  await speakWordSafe(word, fetchTtsBlob, !audioEl.paused);
 }
 
 function hasAiKey() {
@@ -364,7 +357,7 @@ function renderDirectorReply(userText, replyEn, replyZh) {
   `;
 }
 
-async function sendDirectorCommand({ message = "", audioBase64 = null, audioMime = null }) {
+async function sendDirectorCommand({ message = "", audioBase64 = null, audioMime = null, expectedCmdSeq = null }) {
   const sendBtn = document.getElementById("btn-director-send");
   const cur = state.queue[state.queueIndex];
   sendBtn.disabled = true;
@@ -380,11 +373,17 @@ async function sendDirectorCommand({ message = "", audioBase64 = null, audioMime
       is_playing: !audioEl.paused,
       voice: state.settings.voice,
     });
-
+    // Drop stale AI commands if a newer voice command (e.g. "停止") already superseded it! (Codex BUG 22)
+    if (expectedCmdSeq !== null && expectedCmdSeq !== voiceMachine.cmdSeq) {
+      logDiag("voice_cmd_superseded", { expectedCmdSeq, currentCmdSeq: voiceMachine.cmdSeq });
+      return false;
+    }
     renderDirectorReply(res.user_transcript || message || "(语音)", res.reply_en, res.reply_zh);
     await executeDirectorAction(res);
+    return true;
   } catch (err) {
     showToast(err.message, 4000);
+    return false;
   } finally {
     sendBtn.disabled = false;
     sendBtn.textContent = "发送";
@@ -583,7 +582,7 @@ function unlockAudioElement() {
   } catch (e) {}
 }
 
-async function startSmartVoiceRecorder({ btn, labelEl, idleLabel, onAudioReady }) {
+async function startSmartVoiceRecorder({ btn, labelEl, idleLabel, onAudioReady, onCancel = () => {} }) {
   unlockAudioElement();
   if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
     showToast("当前浏览器不支持麦克风权限，请直接打字或在 HTTPS 网页中使用", 4000);
@@ -592,248 +591,209 @@ async function startSmartVoiceRecorder({ btn, labelEl, idleLabel, onAudioReady }
 
   audioEl.pause();
   const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-  const candidates = ["audio/webm;codecs=opus", "audio/webm", "audio/mp4", "audio/aac"];
-  const chosenMime =
-    candidates.find((m) => MediaRecorder.isTypeSupported && MediaRecorder.isTypeSupported(m)) || "";
-
-  const chunks = [];
-  const rec = chosenMime
-    ? new MediaRecorder(stream, { mimeType: chosenMime })
-    : new MediaRecorder(stream);
-
   let audioCtx = null;
   let vadTimer = null;
   let maxTimer = null;
-  let speechDetected = false;
-  let silentFrames = 0;
-  let stopped = false;
+  let rec = null;
 
-  const stopRecordingCleanly = () => {
-    if (stopped) return;
-    stopped = true;
-    clearInterval(vadTimer);
-    clearTimeout(maxTimer);
-    if (audioCtx) {
-      audioCtx.close().catch(() => {});
+  try {
+    const candidates = ["audio/webm;codecs=opus", "audio/webm", "audio/mp4", "audio/aac"];
+    const chosenMime =
+      candidates.find((m) => MediaRecorder.isTypeSupported && MediaRecorder.isTypeSupported(m)) || "";
+
+    const chunks = [];
+    rec = chosenMime ? new MediaRecorder(stream, { mimeType: chosenMime }) : new MediaRecorder(stream);
+
+    let speechDetected = false;
+    let silentFrames = 0;
+    let stopped = false;
+
+    const disposeAll = () => {
+      clearInterval(vadTimer);
+      clearTimeout(maxTimer);
+      disposeMediaStream(stream, audioCtx);
       audioCtx = null;
-    }
-    btn.classList.remove("recording");
-    labelEl.textContent = "识别中...";
-    if (rec.state !== "inactive") {
-      try {
-        rec.stop();
-      } catch (e) {}
-    }
-  };
+    };
 
-  rec.ondataavailable = (e) => {
-    if (e.data && e.data.size > 0) chunks.push(e.data);
-  };
-
-  rec.onstop = () => {
-    stream.getTracks().forEach((t) => t.stop());
-    const blob = new Blob(chunks, { type: rec.mimeType || chosenMime || "audio/mp4" });
-    if (blob.size < 400) {
-      labelEl.textContent = idleLabel;
-      showToast("没有听到声音，请重试");
-      return;
-    }
-    const reader = new FileReader();
-    reader.onloadend = async () => {
-      const base64 = String(reader.result || "").split(",")[1];
-      labelEl.textContent = idleLabel;
-      if (base64) {
-        await onAudioReady(base64, blob.type || "audio/mp4");
+    const stopRecordingCleanly = () => {
+      if (stopped) return;
+      stopped = true;
+      clearInterval(vadTimer);
+      clearTimeout(maxTimer);
+      if (audioCtx) {
+        audioCtx.close().catch(() => {});
+        audioCtx = null;
+      }
+      btn.classList.remove("recording");
+      labelEl.textContent = "识别中...";
+      if (rec && rec.state !== "inactive") {
+        try {
+          rec.stop();
+        } catch (e) {
+          disposeAll();
+          labelEl.textContent = idleLabel;
+          onCancel();
+        }
+      } else {
+        disposeAll();
+        labelEl.textContent = idleLabel;
+        onCancel();
       }
     };
-    reader.readAsDataURL(blob);
-  };
 
-  // Auto-detect silence (1.5s after you stop speaking -> auto-send with zero second click!)
-  try {
-    const AudioCtx = window.AudioContext || window.webkitAudioContext;
-    if (AudioCtx) {
-      audioCtx = new AudioCtx();
-      const source = audioCtx.createMediaStreamSource(stream);
-      const analyser = audioCtx.createAnalyser();
-      analyser.fftSize = 1024;
-      source.connect(analyser);
-      const buf = new Float32Array(analyser.fftSize);
-      let speechFrames = 0;
+    rec.ondataavailable = (e) => {
+      if (e.data && e.data.size > 0) chunks.push(e.data);
+    };
 
-      vadTimer = setInterval(() => {
-        analyser.getFloatTimeDomainData(buf);
-        let sum = 0;
-        for (let i = 0; i < buf.length; i++) sum += buf[i] * buf[i];
-        const rms = Math.sqrt(sum / buf.length);
-
-        if (rms > 0.018) {
-          speechFrames += 1;
-          silentFrames = 0;
-          if (speechFrames >= 2) {
-            speechDetected = true;
-            labelEl.textContent = "在听（说完自动发）";
-          }
-        } else if (speechDetected) {
-          silentFrames += 1;
-          // 15 ticks * 100ms = 1.5 seconds of silence after speaking -> auto send!
-          if (silentFrames >= 15) {
-            stopRecordingCleanly();
-          }
+    rec.onstop = () => {
+      disposeAll();
+      const blob = new Blob(chunks, { type: rec.mimeType || chosenMime || "audio/mp4" });
+      if (blob.size < 400) {
+        labelEl.textContent = idleLabel;
+        showToast("没有听到声音，请重试");
+        onCancel();
+        return;
+      }
+      const reader = new FileReader();
+      reader.onloadend = async () => {
+        const base64 = String(reader.result || "").split(",")[1];
+        labelEl.textContent = idleLabel;
+        if (base64) {
+          await onAudioReady(base64, blob.type || "audio/mp4");
+        } else {
+          onCancel();
         }
-      }, 100);
-    }
-  } catch (e) {}
+      };
+      reader.onerror = () => {
+        labelEl.textContent = idleLabel;
+        onCancel();
+      };
+      reader.readAsDataURL(blob);
+    };
 
-  // Safety cap: auto-stop after 12 seconds max
-  maxTimer = setTimeout(() => stopRecordingCleanly(), 12000);
+    // Auto-detect silence (1.5s after you stop speaking -> auto-send with zero second click!)
+    try {
+      const AudioCtx = window.AudioContext || window.webkitAudioContext;
+      if (AudioCtx) {
+        audioCtx = new AudioCtx();
+        const source = audioCtx.createMediaStreamSource(stream);
+        const analyser = audioCtx.createAnalyser();
+        analyser.fftSize = 1024;
+        source.connect(analyser);
+        const buf = new Float32Array(analyser.fftSize);
+        let speechFrames = 0;
 
-  rec.start();
-  btn.classList.add("recording");
-  labelEl.textContent = "请说话（说完自动发）";
-  return { stop: stopRecordingCleanly };
+        vadTimer = setInterval(() => {
+          analyser.getFloatTimeDomainData(buf);
+          let sum = 0;
+          for (let i = 0; i < buf.length; i++) sum += buf[i] * buf[i];
+          const rms = Math.sqrt(sum / buf.length);
+
+          if (rms > 0.018) {
+            speechFrames += 1;
+            silentFrames = 0;
+            if (speechFrames >= 2) {
+              speechDetected = true;
+              labelEl.textContent = "在听（说完自动发）";
+            }
+          } else if (speechDetected) {
+            silentFrames += 1;
+            if (silentFrames >= 15) {
+              stopRecordingCleanly();
+            }
+          }
+        }, 100);
+      }
+    } catch (e) {}
+
+    maxTimer = setTimeout(() => stopRecordingCleanly(), 12000);
+    rec.start();
+    btn.classList.add("recording");
+    labelEl.textContent = "请说话（说完自动发）";
+    return { stop: stopRecordingCleanly };
+  } catch (err) {
+    clearInterval(vadTimer);
+    clearTimeout(maxTimer);
+    disposeMediaStream(stream, audioCtx);
+    throw err;
+  }
 }
 
 // ==================== Always-On Hands-Free Wake-Word Voice Assistant ====================
 
-const WAKE_WORD_REGEX = /(?:你好\s*电台|电台|小英|小爱|语音助手|助手|hey\s*radio|ok\s*radio|radio)/i;
+// ==================== Foreground Continuous Voice Control (Modular + 9s Follow-Up Window) ====================
 
-function parseCnMinutes(str) {
-  const m = str.match(/(\d+)/);
-  if (m) return parseInt(m[1], 10);
-  const map = { 零: 0, 一: 1, 二: 2, 两: 2, 三: 3, 四: 4, 五: 5, 六: 6, 七: 7, 八: 8, 九: 9 };
-  const m2 = str.match(/([一二两三四五六七八九]?十[一二三四五六七八九]?|[一二两三四五六七八九])/);
-  if (!m2) return 0;
-  const t = m2[1];
-  if (t === "十") return 10;
-  if (t.includes("十")) {
-    const [l, r] = t.split("十");
-    return (l ? map[l] || 1 : 1) * 10 + (r ? map[r] || 0 : 0);
-  }
-  return map[t] || 0;
-}
-
-function parseExplicitVolumePct(str) {
-  if (/一半|50%|百分之五十/.test(str)) return 50;
-  if (/最大|满格|100%|百分之百/.test(str)) return 100;
-  const m1 = str.match(/(\d{1,3})\s*%/);
-  if (m1) return Math.min(100, Math.max(0, parseInt(m1[1], 10)));
-  const m2 = str.match(/(?:调到|调至|设为|放到|开到|百分之)\s*(\d{1,3}|[一二两三四五六七八九]?十[一二三四五六七八九]?|[一二两三四五六七八九])/);
-  if (m2) {
-    const val = parseCnMinutes(m2[1]);
-    if (val >= 0 && val <= 100) return val;
-  }
-  return -1;
-}
-
-function tryInstantLocalControl(cmd) {
-  const low = cmd.toLowerCase();
-  if (/静音|mute/.test(low)) return { action: "set_volume", params: { level: 0 }, reply_zh: "已静音" };
-  if (/音量|声音|声|小声|轻点|大声|响点|volume|quieter|louder/.test(low)) {
-    const pct = parseExplicitVolumePct(low);
-    if (pct >= 0 && pct <= 100) {
-      return { action: "set_volume", params: { level: pct / 100 }, reply_zh: `音量已调到 ${pct}%` };
-    }
-    if (/小|低|轻|减|降|quieter|down|lower/.test(low)) {
-      return { action: "volume_down", params: { step: 0.2 }, reply_zh: "音量已调小" };
-    }
-    if (/大|高|响|加|升|louder|up|higher/.test(low)) {
-      return { action: "volume_up", params: { step: 0.2 }, reply_zh: "音量已调大" };
-    }
-  }
-  if (/(分钟|定时|timer).*(关|停|睡)?|关机/.test(low) && parseCnMinutes(low) > 0) {
-    const mins = parseCnMinutes(low);
-    return { action: "set_timer", params: { minutes: mins }, reply_zh: `已设 ${mins} 分钟后柔和淡出关机` };
-  }
-  if (/^(暂停|停一下|停|pause)$/.test(low) || /暂停播放/.test(low)) {
-    return { action: "pause", params: {}, reply_zh: "已暂停" };
-  }
-  if (/^(关闭|停止|关机|关掉|stop)$/.test(low) || /关闭播放|停止播放/.test(low)) {
-    return { action: "stop", params: {}, reply_zh: "已关闭播放" };
-  }
-  if (/^(继续|播放|继续播放|resume|play)$/.test(low)) {
-    return { action: "resume", params: {}, reply_zh: "继续播放" };
-  }
-  if (/^(下一条|下一首|下一章|下一个|next)$/.test(low)) {
-    return { action: "next", params: {}, reply_zh: "已切下一条" };
-  }
-  if (/^(上一条|上一首|上一章|上一个|prev)$/.test(low)) {
-    return { action: "prev", params: {}, reply_zh: "已回上一条" };
-  }
-  if (/慢一点|慢点|放慢|slower/.test(low)) {
-    return { action: "set_speed", params: { speed: Math.max(0.75, +(state.settings.speed - 0.1).toFixed(2)) }, reply_zh: "已放慢语速" };
-  }
-  if (/快一点|快点|加快|faster/.test(low)) {
-    return { action: "set_speed", params: { speed: Math.min(1.25, +(state.settings.speed + 0.1).toFixed(2)) }, reply_zh: "已加快语速" };
-  }
-  return null;
+function updateHandsFreeStatusUi(text) {
+  const el = document.getElementById("handsfree-status-text");
+  if (el) el.textContent = text;
 }
 
 async function handleHandsFreeTranscript(rawText) {
   const text = (rawText || "").trim();
   if (!text) return;
 
-  const statusEl = document.getElementById("handsfree-status-text");
   const isArmed = Date.now() < state.wakeWordArmedUntil;
   const wakeMatch = text.match(WAKE_WORD_REGEX);
-
-  // Strict wake-word gate: ignore family conversation & background audio unless wake word was spoken!
-  if (!wakeMatch && !isArmed) {
-    return;
-  }
+  if (!wakeMatch && !isArmed) return;
 
   let commandText = text;
   if (wakeMatch) {
-    // Strip everything up to and including the wake word
     const cutIdx = wakeMatch.index + wakeMatch[0].length;
     commandText = text.slice(cutIdx).replace(/^[\s,，。、：:！!？?]+/, "").trim();
   }
 
-  // If user only said "电台" / "小英" without a command yet, arm for 7 seconds and duck volume!
-  if (!commandText || commandText.length < 1) {
-    state.wakeWordArmedUntil = Date.now() + 7000;
-    if (!audioEl.paused) audioEl.volume = Math.min(audioEl.volume, 0.25);
-    if (statusEl) statusEl.textContent = "👂 我在听！请直接说出指令（7 秒内无需再叫唤醒词）...";
-    showToast("👂 我在听！请直接说出指令", 2500);
+  // Wake word alone -> open 9s listening window
+  if (!commandText) {
+    state.wakeWordArmedUntil = Date.now() + 9000;
+    if (!audioEl.paused && !detectIOS()) audioEl.volume = Math.min(audioEl.volume, 0.25);
+    updateHandsFreeStatusUi("👂 我在听！请直接说出指令（9 秒内无需再叫唤醒词）...");
+    showToast("👂 我在听！请直接说出指令", 2200);
     setTimeout(() => {
       if (Date.now() >= state.wakeWordArmedUntil && !state.sleepGuardPromptOpen) {
-        audioEl.volume = state.settings.volume ?? 0.85;
-        if (statusEl && state.handsFreeOn) {
-          statusEl.textContent = "🟢 免提待命中：叫「电台」或「小英」+指令（如“电台，音量小点 / 切到路加福音第三章 / 五分钟后关机 / 暂停”），普通聊天不误触发";
+        if (!detectIOS()) audioEl.volume = state.settings.volume ?? 0.85;
+        if (state.handsFreeOn && voiceMachine.state === "LISTENING") {
+          updateHandsFreeStatusUi("🟢 前台语音监听中：叫「小英」或「你好小英」+指令（如“小英，音量小点 / 切到路加福音第三章 / 暂停”）");
         }
       }
-    }, 7100);
+    }, 9200);
     return;
   }
 
-  state.wakeWordArmedUntil = 0;
-  audioEl.volume = state.settings.volume ?? 0.85;
-  if (statusEl) statusEl.textContent = `🎙️ 收到指令：「${commandText}」正在执行...`;
+  // Serialize voice commands with cmdSeq — stop/pause immediately supersedes any older in-flight AI command!
+  const mySeq = ++voiceMachine.cmdSeq;
+  if (!detectIOS()) audioEl.volume = state.settings.volume ?? 0.85;
+  updateHandsFreeStatusUi(`🎙️ 收到指令：「${commandText}」正在执行...`);
 
-  // 1. Instant <50ms fast-path for volume / pause / stop / timer / speed / next
-  const instant = tryInstantLocalControl(commandText);
+  const instant = tryInstantLocalControl(commandText, state.settings.speed);
   if (instant) {
+    if (instant.priority === "high") {
+      invalidatePlaybackSession({ reason: `voice_${instant.action}`, audioEl });
+    }
     renderDirectorReply(commandText, "", instant.reply_zh);
     await executeDirectorAction(instant);
-    if (statusEl && state.handsFreeOn) {
-      statusEl.textContent = `✅ 已执行「${commandText}」· 继续待命中（叫「电台」或「小英」随时下下一条指令）`;
-    }
-    return;
+  } else {
+    voiceMachine.state = "PROCESSING";
+    await sendDirectorCommand({ message: commandText, expectedCmdSeq: mySeq });
   }
 
-  // 2. Full Gemini AI path for switching Bible chapters, novels, news, questions, etc.
-  await sendDirectorCommand({ message: commandText });
-  if (statusEl && state.handsFreeOn) {
-    statusEl.textContent = `✅ 已执行「${commandText}」· 继续待命中（叫「电台」或「小英」随时下下一条指令）`;
+  // Keep a 9-second follow-up window AFTER completing a command so user can say "再小一点" / "下一章" immediately!
+  if (state.handsFreeOn && mySeq === voiceMachine.cmdSeq) {
+    state.wakeWordArmedUntil = Date.now() + 9000;
+    voiceMachine.state = "LISTENING";
+    updateHandsFreeStatusUi(`✅ 已执行「${commandText}」· 9 秒内可直接继续下达下一条指令（无需再叫唤醒词）`);
   }
 }
 
 function stopHandsFreeWakeWord() {
   state.handsFreeOn = false;
   state.wakeWordArmedUntil = 0;
+  voiceMachine.state = "OFF";
+  voiceMachine.consecutiveErrors = 0;
   if (state.handsFreeRec) {
     try {
       state.handsFreeRec.onend = null;
+      state.handsFreeRec.onstart = null;
+      state.handsFreeRec.onerror = null;
       state.handsFreeRec.stop();
     } catch (e) {}
     state.handsFreeRec = null;
@@ -842,7 +802,7 @@ function stopHandsFreeWakeWord() {
   const banner = document.getElementById("handsfree-banner");
   if (btn) {
     btn.classList.remove("guard-on");
-    btn.textContent = "👂 免提常开: 关";
+    btn.textContent = "🎙️ 前台语音控制: 关";
   }
   if (banner) banner.classList.add("hidden");
 }
@@ -851,23 +811,31 @@ function toggleHandsFreeWakeWord(forceVal = null) {
   const next = forceVal !== null ? !!forceVal : !state.handsFreeOn;
   if (!next) {
     stopHandsFreeWakeWord();
-    showToast("已关闭免提语音唤醒");
+    showToast("已关闭前台语音控制");
     return;
   }
 
   unlockAudioElement();
   const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
   if (!SR) {
-    showToast("当前浏览器不支持常开语音唤醒，请用 Chrome / Edge 或 iPhone Safari 16+，也可点左侧「🎙️ 说话点播」", 4500);
+    showToast("当前浏览器不支持前台语音控制，请用 Chrome / Edge 或点左侧「🎙️ 说话点播」", 4500);
     return;
   }
 
   const startRec = () => {
     if (!state.handsFreeOn) return;
+    voiceMachine.state = "STARTING";
     const rec = new SR();
     rec.lang = "zh-CN";
     rec.continuous = true;
     rec.interimResults = false;
+
+    rec.onstart = () => {
+      voiceMachine.state = "LISTENING";
+      voiceMachine.consecutiveErrors = 0;
+      const iosHint = detectIOS() ? "（注：iPhone 锁屏后会暂停监听，锁屏请用耳机按键）" : "";
+      updateHandsFreeStatusUi(`🟢 前台语音监听中：叫「小英」或「你好小英」+指令${iosHint}`);
+    };
 
     rec.onresult = (event) => {
       for (let i = event.resultIndex; i < event.results.length; i++) {
@@ -879,42 +847,64 @@ function toggleHandsFreeWakeWord(forceVal = null) {
     };
 
     rec.onerror = (e) => {
+      voiceMachine.consecutiveErrors += 1;
+      logDiag("voice_rec_error", { error: e.error, count: voiceMachine.consecutiveErrors });
       if (e.error === "not-allowed" || e.error === "service-not-allowed") {
         stopHandsFreeWakeWord();
         showToast("麦克风权限未开启，请在浏览器地址栏允许麦克风后重试", 4000);
+        return;
+      }
+      if (voiceMachine.consecutiveErrors >= 5) {
+        voiceMachine.state = "ERROR";
+        updateHandsFreeStatusUi("⚠️ 语音监听连续出错已暂停，请重新点击「前台语音控制」恢复");
+        state.handsFreeOn = false;
+        const btn = document.getElementById("btn-handsfree-wake");
+        if (btn) {
+          btn.classList.remove("guard-on");
+          btn.textContent = "🎙️ 前台语音控制: 关";
+        }
       }
     };
 
     rec.onend = () => {
-      // Automatically keep listening indefinitely while Hands-Free mode is ON!
-      if (state.handsFreeOn) {
+      if (state.handsFreeOn && voiceMachine.state !== "ERROR") {
+        voiceMachine.state = "RESTARTING";
+        const delay = Math.min(2500, 350 * Math.pow(1.5, Math.min(voiceMachine.consecutiveErrors, 4)));
         setTimeout(() => {
-          if (state.handsFreeOn && !state.isDirectorRecording && !state.isRecording) {
-            try {
-              startRec();
-            } catch (e) {}
+          if (state.handsFreeOn && !state.isDirectorRecording && !state.isRecording && document.visibilityState === "visible") {
+            startRec();
           }
-        }, 350);
+        }, delay);
       }
     };
 
     try {
       rec.start();
       state.handsFreeRec = rec;
-    } catch (e) {}
+    } catch (e) {
+      voiceMachine.state = "ERROR";
+      updateHandsFreeStatusUi("⚠️ 启动监听失败，请重试");
+    }
   };
 
   state._restartHandsFreeRec = startRec;
   state.handsFreeOn = true;
+  voiceMachine.consecutiveErrors = 0;
   const btn = document.getElementById("btn-handsfree-wake");
   const banner = document.getElementById("handsfree-banner");
   if (btn) {
     btn.classList.add("guard-on");
-    btn.textContent = "👂 免提常开: 开";
+    btn.textContent = "🎙️ 前台语音控制: 开";
   }
   if (banner) banner.classList.remove("hidden");
+  updateHandsFreeStatusUi("⏳ 正在启动麦克风语音监听...");
   startRec();
-  showToast("🟢 免提唤醒已常开！以后直接叫「电台，音量小点 / 切到路加福音第三章 / 五分钟后关机」，不用碰屏幕！", 4500);
+  showToast(
+    detectIOS()
+      ? "🎙️ 已开启前台语音控制（亮屏前台叫「小英」控台；iPhone 锁屏无法后台监听，睡前请用稳定定时）"
+      : "🟢 前台语音控制已开启！叫「小英，音量小点 / 切到路加福音第三章 / 五分钟后关机」即可",
+    4500
+  );
 }
 
 async function toggleDirectorMic() {
@@ -940,6 +930,15 @@ async function toggleDirectorMic() {
       btn,
       labelEl: label,
       idleLabel: "说话点播",
+      onCancel: () => {
+        state.isDirectorRecording = false;
+        state.directorRecorder = null;
+        if (state.handsFreeOn && state._restartHandsFreeRec) {
+          setTimeout(() => {
+            if (state.handsFreeOn && !state.isDirectorRecording && !state.isRecording) state._restartHandsFreeRec();
+          }, 400);
+        }
+      },
       onAudioReady: async (base64, mime) => {
         state.isDirectorRecording = false;
         state.directorRecorder = null;
@@ -1059,20 +1058,24 @@ function syncActiveSubtitle(curTime, dur) {
   let activeIdx = 0;
 
   if (segs[0].timed) {
-    // Switch strictly AFTER the previous sentence finishes speaking & enters its pause (no early jump!)
-    for (let i = segs.length - 1; i >= 0; i--) {
-      const threshold = typeof segs[i].switchAt === "number" ? segs[i].switchAt : segs[i].start + 0.1;
+    // Binary search over monotonic sentence timestamps (O(log N))
+    let lo = 0;
+    let hi = segs.length - 1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      const threshold = typeof segs[mid].switchAt === "number" ? segs[mid].switchAt : segs[mid].start + 0.1;
       if (adjustedTime >= threshold) {
-        activeIdx = i;
-        break;
+        activeIdx = mid;
+        lo = mid + 1;
+      } else {
+        hi = mid - 1;
       }
     }
   } else if (dur > 0) {
     const curTrack = state.queue[state.queueIndex];
-    // Account for realistic intro/outro pauses on studio human Bible MP3s and LibriVox audiobooks
     let intro = 0;
     let outro = 0;
-    if (curTrack && curTrack.bookTitle && dur > 60) {
+    if (curTrack && curTrack.bookTitle && curTrack.isOriginalAudio && dur > 60) {
       intro = 18;
       outro = 8;
     } else if (curTrack && curTrack.type === "bible" && curTrack.isOriginalAudio && dur > 30) {
@@ -1080,13 +1083,17 @@ function syncActiveSubtitle(curTime, dur) {
       outro = 4.5;
     }
     const effectiveDur = Math.max(1, dur - intro - outro);
-    // Hold 0.45s so the highlight finishes the current paragraph's trailing words before advancing
     const delayedTime = adjustedTime - intro - 0.45;
     const ratio = Math.min(0.9999, Math.max(0, delayedTime / effectiveDur));
-    for (let i = segs.length - 1; i >= 0; i--) {
-      if (ratio >= segs[i].ratioStart) {
-        activeIdx = i;
-        break;
+    let lo = 0;
+    let hi = segs.length - 1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      if (ratio >= segs[mid].ratioStart) {
+        activeIdx = mid;
+        lo = mid + 1;
+      } else {
+        hi = mid - 1;
       }
     }
   }
@@ -1094,22 +1101,35 @@ function syncActiveSubtitle(curTime, dur) {
   if (activeIdx === state.activeSubIndex || activeIdx < 0) return;
   state.activeSubIndex = activeIdx;
 
+  const curTrack = state.queue[state.queueIndex];
   const pct = segs.length > 0 ? Math.round(((activeIdx + 1) / segs.length) * 100) : 0;
   const progEl = document.getElementById("lr-progress-label");
   if (progEl) {
-    const modeTag = segs[0].timed ? "🎯 精准毫秒同步" : "📖 比例同步";
+    // Honest 3-tier subtitle precision label (fixes Codex Illusion #4)
+    const kind = curTrack?.segmentKind || (segs[0].timed ? "tts_native" : "estimated");
+    const modeTag =
+      kind === "tts_native"
+        ? "🎯 原生句级同步"
+        : kind === "ai_estimated"
+        ? "🤖 AI 估算对齐"
+        : "📖 比例估算跟随";
     const offTag = state.syncOffsetSec ? ` (${state.syncOffsetSec > 0 ? "+" : ""}${state.syncOffsetSec}s)` : "";
     progEl.textContent = `${modeTag}${offTag}：第 ${activeIdx + 1} / ${segs.length} 句（${pct}%）`;
   }
 
-  [document.getElementById("lr-text"), document.getElementById("sheet-transcript")].forEach((box) => {
+  const sheetVisible = !document.getElementById("player-sheet").classList.contains("hidden");
+  const boxes = sheetVisible
+    ? [document.getElementById("lr-text"), document.getElementById("sheet-transcript")]
+    : [document.getElementById("lr-text")];
+
+  boxes.forEach((box) => {
+    if (!box) return;
     box.querySelectorAll(".sub-seg.active").forEach((el) => el.classList.remove("active"));
     const target = box.querySelector(`.sub-seg[data-sub-idx="${activeIdx}"]`);
     if (target) {
       target.classList.add("active");
       const container = box.closest(".live-reader-body") || box.closest(".sheet-body");
       if (container && container.clientHeight > 0) {
-        // Exact viewport-relative delta works 100% reliably on both PC and iPhone/iPad Safari!
         const cRect = container.getBoundingClientRect();
         const tRect = target.getBoundingClientRect();
         const delta = tRect.top - cRect.top;
@@ -1149,6 +1169,7 @@ async function generateAiSubtitlesForTrack(track, silent = false) {
     });
     if (res.segments && res.segments.length) {
       track.segments = res.segments;
+      track.segmentKind = "ai_estimated";
       track.text = res.text || track.text;
       // Only repaint if this track is still the current playing track
       if (state.queue[state.queueIndex] === track) {
@@ -1203,60 +1224,64 @@ async function loadGutenbergChapterForTrack(track, chapterNum) {
   return false;
 }
 
-async function autoLoadSubtitlesIfNeeded(track, reqId) {
+async function autoLoadSubtitlesIfNeeded(track, sessionId) {
   const statusEl = document.getElementById("lr-status");
   const btn = document.getElementById("btn-lr-transcribe");
   statusEl.classList.add("hidden");
   btn.classList.toggle("hidden", !track.isOriginalAudio);
-  document.getElementById("btn-lr-prev-ch").classList.toggle("hidden", !track.bookTitle);
-  document.getElementById("btn-lr-next-ch").classList.toggle("hidden", !track.bookTitle);
+  // Only show manual chapter-text shift buttons on original LibriVox human audiobooks — NEVER on precision TTS novels! (Codex BUG 11)
+  const allowManualTextShift = Boolean(track.bookTitle && track.isOriginalAudio);
+  document.getElementById("btn-lr-prev-ch").classList.toggle("hidden", !allowManualTextShift);
+  document.getElementById("btn-lr-next-ch").classList.toggle("hidden", !allowManualTextShift);
 
   if (!track.isOriginalAudio || (track.segments && track.segments.length)) return;
-  // Studio human-narrated Bible: auto-align official verses directly to the real narrator MP3 using Gemini!
   if (track.skipAutoTranscribe) {
+    // Never silently align mismatched Bible translations (e.g. WEB text vs BSB audio — Codex BUG 09)!
+    if (track.audioMatchesText === false) {
+      statusEl.textContent = "🎙️ 真人音频为 BSB 译本，与当前显示译本略有差异（采用比例跟随，如需逐字对齐可切换 BSB 译本或 AI 精准读）";
+      statusEl.classList.remove("hidden");
+      return;
+    }
     if (hasAiKey() && track.audioUrl && state.activeSubSegments.length > 1 && state.activeSubSegments.length <= 120) {
-      statusEl.textContent = "🎙️ 真人深情朗读中 · 正在用 AI 自动精准对齐每节经文时间戳（约 5 秒）...";
+      statusEl.textContent = "🎙️ 真人深情朗读中 · 正在用 AI 估算每节经文时间戳（约 5 秒）...";
       statusEl.classList.remove("hidden");
       try {
         const blocks = state.activeSubSegments.map((s) => s.text);
-        const res = await apiPost("/api/ai/align", {
-          audio_url: track.audioUrl,
-          blocks,
-        });
-        if (reqId !== state.playRequestId) return;
+        const res = await apiPost(
+          "/api/ai/align",
+          { audio_url: track.audioUrl, blocks },
+          { signal: playerMachine.controller?.signal }
+        );
+        if (!isSessionActive(sessionId)) return;
         if (res.aligned && res.segments && res.segments.length && state.queue[state.queueIndex] === track) {
           const dur = audioEl.duration || 0;
           const lastStart = res.segments[res.segments.length - 1].start || 0;
-          // Guard: reject any partial/compressed alignment whose final timestamp falls far short of real duration
           if (dur > 30 && lastStart < dur * 0.65) {
-            statusEl.textContent = "🎙️ 真人专业朗读中：浅蓝色块同步标出当前段落（可点「延后2s / 提前2s」微调）";
+            statusEl.textContent = "🎙️ 真人专业朗读中：浅蓝色块按比例跟随当前段落（可点「延后2s / 提前2s」微调）";
             statusEl.classList.remove("hidden");
             return;
           }
           track.segments = res.segments;
+          track.segmentKind = "ai_estimated";
           renderSyncedSubtitles(track);
           state.activeSubIndex = -1;
           syncActiveSubtitle(audioEl.currentTime || 0, audioEl.duration || 0);
-          statusEl.textContent = "✅ 已完成真人语音逐节精确对齐！浅蓝块会在每节读完停顿处平稳切到下一节";
+          statusEl.textContent = "✅ 已完成 AI 估算对齐（浅蓝块会在每节停顿处平稳切到下一节，可随时微调）";
           return;
         }
-      } catch (e) {
-        // Gracefully keep improved speaking-time weighted sync
-      }
+      } catch (e) {}
     }
-    statusEl.textContent = "🎙️ 真人专业朗读中：浅蓝色块同步标出当前段落（可点「延后2s / 提前2s」微调）";
+    statusEl.textContent = "🎙️ 真人专业朗读中：浅蓝色块按比例跟随当前段落（可点「延后2s / 提前2s」微调）";
     statusEl.classList.remove("hidden");
     return;
   }
 
-  // 1. For LibriVox classic books, load exact free full text from Project Gutenberg!
   if (track.bookTitle) {
     const ok = await loadGutenbergChapterForTrack(track, track.gutenbergChapter || track.chapterIndex || 1);
-    if (reqId !== state.playRequestId) return;
+    if (!isSessionActive(sessionId)) return;
     if (ok) return;
   }
 
-  // 2. For original news podcasts / BBC / VOA / TED (or unmatched book), auto-transcribe with Gemini!
   if (hasAiKey()) {
     await generateAiSubtitlesForTrack(track, true);
   } else {
@@ -1301,147 +1326,174 @@ function updateLiveReaderPanel(track) {
   document.getElementById("btn-lr-toggle").textContent = state.liveReaderCollapsed ? "展开字幕" : "收起字幕";
 }
 
-async function playQueue(tracks, startIndex = 0) {
+async function playQueue(tracks, startIndex = 0, existingSession = null) {
   if (!tracks || !tracks.length) return;
+  // Release Object URLs from any previous queue cleanly before replacing! (Claude P0-1 & Codex BUG 18)
+  if (state.queue && state.queue !== tracks) {
+    state.queue.forEach((oldTr) => revokeTrackResources(oldTr, ""));
+  }
   state.queue = tracks;
   state.queueIndex = startIndex;
-  await playCurrentTrack();
+  await playCurrentTrack(existingSession);
 }
 
 async function playSingleTrack(track) {
   await playQueue([track], 0);
 }
 
-function stopAudioImmediately() {
+function stopAudioImmediately({ invalidate = true, lockSleep = false, reason = "stop" } = {}) {
   clearInterval(fadeOutAndPause._id);
+  if (invalidate) {
+    invalidatePlaybackSession({ reason, lockSleep, audioEl });
+  }
+  const prevSrc = audioEl.src;
   audioEl.pause();
   audioEl.removeAttribute("src");
   audioEl.load();
-  audioEl.volume = state.settings.volume ?? 0.85;
+  if (!detectIOS()) audioEl.volume = state.settings.volume ?? 0.85;
   syncPlayButtons(false);
+  clearSwitchingStatus();
+  if (invalidate && prevSrc && prevSrc.startsWith("blob:")) {
+    // Allow current queue to release unused blobs
+    pruneQueueObjectUrls(state.queue, -10, "");
+  }
 }
 
-async function prefetchNextQueueTrack(ahead = 2) {
-  // Sequentially pre-synthesize the next 2 pages in background RAM so we don't burst Edge TTS concurrency
-  // while STILL keeping upcoming pages 100% ready for instant zero-gap page flips!
-  const reqSnapshot = state.playRequestId;
+async function prefetchNextQueueTrack(ahead = 2, sessionId = playerMachine.sessionId) {
   for (let offset = 1; offset <= ahead; offset++) {
-    if (reqSnapshot !== state.playRequestId) return;
+    if (!isSessionActive(sessionId)) return;
     const next = state.queue[state.queueIndex + offset];
     if (!next || next.audioUrl || next.cachedUrl || !next.text) continue;
     try {
-      await resolveTrackAudioUrl(next);
+      await resolveTrackAudioUrl(next, playerMachine.controller?.signal);
     } catch (e) {}
   }
 }
 
 async function recoverStalledAudio(reason = "网络卡顿") {
   const track = state.queue[state.queueIndex];
-  if (!track || state.isRecoveringStall) return;
-  const reqId = state.playRequestId;
-  state.isRecoveringStall = true;
-  state.stallRecoverCount += 1;
+  const sessionId = playerMachine.sessionId;
+  if (!track || !playerMachine.desiredPlaying || playerMachine.sleepLocked) return;
+  if (playerMachine.isRecovering) return;
+  if (Date.now() < playerMachine.visibilityGraceUntil) {
+    playerMachine.lastProgressAt = Date.now();
+    return;
+  }
 
-  const resumeTime = Math.max(0, (audioEl.currentTime || 0) - 1);
-  setSwitchingStatus(`🔄 检测到${reason}，正在自动续接恢复播放（第 ${state.stallRecoverCount} 次）...`);
+  playerMachine.isRecovering = true;
+  playerMachine.status = "RECOVERING";
+  playerMachine.retryCount += 1;
+  markUnexpectedInterruption();
+  clearTimeout(playerMachine.recoveryTimer);
+  playerMachine.recoveryTimer = null;
 
+  const resumeTime = Math.max(0, (audioEl.currentTime || 0) - 0.5);
+  logDiag("recover_start", { sessionId, reason, retryCount: playerMachine.retryCount, resumeTime }, audioEl);
+  setSwitchingStatus(`🔄 检测到${reason}，正在自动续接（第 ${playerMachine.retryCount}/3 次）...`);
+
+  let scheduledRetry = false;
   try {
-    if (track.isOriginalAudio && state.stallRecoverCount >= 3 && track.text && track.text.length > 40) {
-      // Remote MP3 host failed 3 times -> seamlessly fall back to timed AI TTS so reading NEVER stops dead!
-      showToast("原声服务器暂时卡顿，已自动切换为精准美音续播本章！", 4000);
-      const pages = splitTextIntoPages(track.text, 1500, 900);
-      const fallbackTracks = pages.map((p, idx) => ({
-        ...track,
-        id: `${track.id}_ai_fb_p${idx + 1}`,
-        title: pages.length > 1 ? `${track.title} (续播第 ${idx + 1}/${pages.length} 页)` : track.title,
-        text: p,
-        audioUrl: null,
-        cachedUrl: null,
-        _resolvePromise: null,
-        isOriginalAudio: false,
-        skipAutoTranscribe: false,
-        segments: null,
-      }));
-      state.isRecoveringStall = false;
-      state.stallRecoverCount = 0;
-      await playQueue(fallbackTracks, 0);
+    // 1. For local Blob TTS tracks, ALWAYS try simple audioEl.play() first before touching src! (Claude P0-2 & Codex P0-2)
+    if (!track.isOriginalAudio && track.audioUrl && playerMachine.retryCount === 1) {
+      audioEl.playbackRate = state.settings.speed;
+      if (!detectIOS()) audioEl.volume = state.settings.volume ?? 0.85;
+      await audioEl.play();
+      if (!isSessionActive(sessionId)) return;
+      playerMachine.lastProgressAt = Date.now();
+      playerMachine.status = "PLAYING";
+      clearSwitchingStatus();
+      showToast("✅ 已自动恢复播放！", 2000);
       return;
     }
 
+    // 2. For local TTS track whose blob actually errored on attempt >= 2, re-synthesize cleanly & revoke old URL
     if (!track.isOriginalAudio && track.text) {
-      // Re-synthesize TTS blob cleanly if local blob/network failed
+      revokeTrackResources(track, "");
       track.audioUrl = null;
       track._resolvePromise = null;
-      const freshUrl = await resolveTrackAudioUrl(track);
-      if (reqId !== state.playRequestId) return;
+      const freshUrl = await resolveTrackAudioUrl(track, playerMachine.controller?.signal);
+      if (!isSessionActive(sessionId)) return;
       audioEl.src = freshUrl;
-    } else if (track.audioUrl) {
-      // Reload remote MP3 cleanly at the exact resume position
+    } else if (track.cachedUrl || track.audioUrl) {
+      // 3. Remote MP3 / cached track: reload cleanly at exact resume position with AbortController-bound listener!
       const baseSrc = track.cachedUrl || track.audioUrl;
       audioEl.src = baseSrc;
       audioEl.load();
     }
 
     audioEl.playbackRate = state.settings.speed;
-    audioEl.volume = state.settings.volume ?? 0.85;
+    if (!detectIOS()) audioEl.volume = state.settings.volume ?? 0.85;
     if (resumeTime > 2) {
-      const seekOnce = () => {
-        audioEl.removeEventListener("loadedmetadata", seekOnce);
-        if (audioEl.duration && resumeTime < audioEl.duration - 1) {
-          try {
-            audioEl.currentTime = resumeTime;
-          } catch (e) {}
-        }
-      };
-      audioEl.addEventListener("loadedmetadata", seekOnce);
+      const sig = playerMachine.controller?.signal;
+      audioEl.addEventListener(
+        "loadedmetadata",
+        () => {
+          if (!isSessionActive(sessionId)) return;
+          if (audioEl.duration && resumeTime < audioEl.duration - 1) {
+            try {
+              audioEl.currentTime = resumeTime;
+            } catch (e) {}
+          }
+        },
+        { once: true, signal: sig }
+      );
     }
+
     await audioEl.play();
-    if (reqId !== state.playRequestId) return;
-    state.lastAudioProgressAt = Date.now();
+    if (!isSessionActive(sessionId)) return;
+    playerMachine.lastProgressAt = Date.now();
+    playerMachine.status = "PLAYING";
     clearSwitchingStatus();
     showToast("✅ 已自动恢复播放！", 2000);
   } catch (err) {
-    if (reqId !== state.playRequestId) return;
-    if (state.stallRecoverCount < 3) {
-      setTimeout(() => {
-        if (reqId === state.playRequestId) {
-          state.isRecoveringStall = false;
+    if (!isSessionActive(sessionId) || err?.name === "AbortError") return;
+    logDiag("recover_err", { sessionId, errName: err?.name, errMsg: err?.message, retryCount: playerMachine.retryCount }, audioEl);
+
+    // NEVER auto-skip pages or retry-loop on Safari NotAllowedError! Ask user for 1 tap instead (Codex BUG 06)
+    if (err && err.name === "NotAllowedError") {
+      playerMachine.status = "PAUSED";
+      syncPlayButtons(false);
+      setSwitchingStatus("浏览器暂停了自动续播，请点右侧按钮继续播放", { showResumeBtn: true });
+      return;
+    }
+
+    if (playerMachine.retryCount < 3) {
+      scheduledRetry = true;
+      playerMachine.recoveryTimer = setTimeout(() => {
+        playerMachine.isRecovering = false;
+        if (isSessionActive(sessionId) && playerMachine.desiredPlaying) {
           recoverStalledAudio("重新连接");
         }
-      }, 1500);
+      }, 1800 * playerMachine.retryCount);
       return;
     }
-    clearSwitchingStatus();
-    if (state.queueIndex + 1 < state.queue.length) {
-      showToast("当前段多次连接失败，已自动跳到下一段继续播", 3000);
-      state.isRecoveringStall = false;
-      state.stallRecoverCount = 0;
-      await playNextInQueue();
-      return;
-    }
-    showToast("网络暂时中断，点一下播放键即可续播", 3500);
+
+    // Never silently read podcast description or restart chapter at Page 0! Report clearly and preserve exact progress!
+    playerMachine.status = "ERROR";
+    syncPlayButtons(false);
+    setSwitchingStatus("网络中断无法自动恢复，已保留当前位置，请点右侧重试", { showResumeBtn: true });
+    showToast("网络暂时中断，已为你保留当前位置，点播放键即可续播", 4000);
   } finally {
-    state.isRecoveringStall = false;
+    if (!scheduledRetry) {
+      playerMachine.isRecovering = false;
+    }
   }
 }
 
-async function playCurrentTrack() {
+async function playCurrentTrack(existingSession = null) {
   const track = state.queue[state.queueIndex];
   if (!track) return;
 
-  // Immediately flush old audio buffer BEFORE any await so previous chapter can NEVER replay a single syllable!
-  const reqId = ++state.playRequestId;
+  // Create or reuse authoritative playback session BEFORE any await! (Fixes Codex BUG 01 & 02)
+  const session = existingSession || beginPlaybackIntent(`play_${track.id || "track"}`, audioEl);
+  const { sessionId, signal } = session;
+  markSwitchStart();
   state.syncOffsetSec = 0;
-  state.stallRecoverCount = 0;
-  state.isRecoveringStall = false;
-  state.lastAudioTime = 0;
-  state.lastAudioProgressAt = Date.now();
-  stopAudioImmediately();
 
-  // Save reading bookmark automatically for novels & biographies so user can rotate between books effortlessly!
-  if (track.type === "novel" && track.bookTitle) {
-    saveBookProgress(track.bookTitle, track.zhTitle || track.bookTitle, track.chapterNum || 1, track.pageNum || 1, track.totalChapters || 0);
-  }
+  // Flush old audio buffer WITHOUT invalidating our brand-new session!
+  stopAudioImmediately({ invalidate: false });
+  // Enforce sliding Object URL memory window (prev + current + next 2) so iPhone RAM never leaks!
+  pruneQueueObjectUrls(state.queue, state.queueIndex, track.audioUrl || "");
 
   document.getElementById("mini-player").classList.remove("hidden");
   document.getElementById("mini-title").textContent = track.title;
@@ -1449,7 +1501,7 @@ async function playCurrentTrack() {
     ? `正在加载离线音频：${track.title}`
     : track.audioUrl
     ? `正在缓冲真人音频：${track.title}`
-    : `正在准备语音与同步字幕（约 1-2 秒）：${track.title}`;
+    : `正在准备语音与同步字幕：${track.title}`;
   setSwitchingStatus(loadMsg);
   document.getElementById("mini-progress-fill").style.width = "0%";
   document.getElementById("seek-slider").value = 0;
@@ -1464,46 +1516,61 @@ async function playCurrentTrack() {
   renderQueueList();
 
   try {
-    const url = await resolveTrackAudioUrl(track);
-    if (reqId !== state.playRequestId) return; // Newer program selected while loading
+    const url = await resolveTrackAudioUrl(track, signal);
+    if (!isSessionActive(sessionId)) return;
     if (track.segments && track.segments.length) {
       renderSyncedSubtitles(track);
     }
     audioEl.src = url;
     audioEl.playbackRate = state.settings.speed;
-    audioEl.volume = state.settings.volume ?? 0.85;
+    if (!detectIOS()) audioEl.volume = state.settings.volume ?? 0.85;
+    playerMachine.status = "READY";
     await audioEl.play();
-    if (reqId !== state.playRequestId) return;
+    if (!isSessionActive(sessionId)) return;
+
+    playerMachine.status = "PLAYING";
+    playerMachine.lastProgressAt = Date.now();
+    markPlayingStarted();
     clearSwitchingStatus();
-    state.lastAudioProgressAt = Date.now();
     document.getElementById("mini-meta").textContent = `${track.source || "个人英文电台"} · 点击展开全屏字幕`;
     updateMediaSession(track);
     syncPlayButtons(true);
     state.activeSubIndex = -1;
     syncActiveSubtitle(audioEl.currentTime || 0, audioEl.duration || 0);
-    autoLoadSubtitlesIfNeeded(track, reqId);
-    // Silently pre-fetch next 2 pages in background RAM so page flips have ZERO wait!
-    prefetchNextQueueTrack(2);
+
+    // Save reading bookmark ONLY after playback actually starts (safely wrapped, no heavy shelf redraw on other tabs!)
+    if (track.type === "novel" && track.bookTitle) {
+      saveBookProgress(
+        track.bookTitle,
+        track.zhTitle || track.bookTitle,
+        track.chapterNum || 1,
+        track.pageNum || 1,
+        track.totalChapters || 0
+      );
+    }
+
+    autoLoadSubtitlesIfNeeded(track, sessionId);
+    prefetchNextQueueTrack(2, sessionId);
   } catch (err) {
-    if (reqId !== state.playRequestId || err?.name === "AbortError") return;
-    console.error(err);
-    clearSwitchingStatus();
-    // In a multi-track Bedtime/News/Novel queue, retry once or auto-skip cleanly instead of freezing!
-    if (state.queueIndex + 1 < state.queue.length) {
-      showToast(`当前页加载异常，自动切到下一页继续播...`, 2500);
-      state.queueIndex += 1;
-      setTimeout(() => {
-        if (reqId === state.playRequestId) playCurrentTrack();
-      }, 600);
+    if (!isSessionActive(sessionId) || err?.name === "AbortError") return;
+    logDiag("play_err", { sessionId, errName: err?.name, errMsg: err?.message }, audioEl);
+
+    if (err && err.name === "NotAllowedError") {
+      playerMachine.status = "PAUSED";
+      syncPlayButtons(false);
+      setSwitchingStatus("需要你轻点一下恢复声音播放（Safari 自动播放限制）", { showResumeBtn: true });
       return;
     }
-    document.getElementById("mini-meta").textContent = "加载超时，请点播放键重试";
-    showToast(`切换提示：${err.message}`, 3200);
+
+    playerMachine.status = "ERROR";
     syncPlayButtons(false);
+    setSwitchingStatus(`加载受阻：${err.message || "网络超时"}，请点右侧重试`, { showResumeBtn: true });
+    showToast(`播放提示：${err.message}`, 3500);
   }
 }
 
 async function playNextInQueue() {
+  if (playerMachine.sleepLocked) return;
   if (state.queueIndex + 1 < state.queue.length) {
     state.queueIndex += 1;
     await playCurrentTrack();
@@ -1512,6 +1579,7 @@ async function playNextInQueue() {
   const current = state.queue[state.queueIndex];
   const autoNext = document.getElementById("bible-auto-next")?.checked;
   if (current && current.type === "bible" && autoNext && current.nextChapter) {
+    const session = beginPlaybackIntent(`bible_auto_next_${current.nextChapter}`, audioEl);
     setSwitchingStatus(`正在自动续播下一章：第 ${current.nextChapter} 章...`);
     showToast(`自动续播下一章：第 ${current.nextChapter} 章`);
     state.bibleState.chapter = current.nextChapter;
@@ -1520,12 +1588,14 @@ async function playNextInQueue() {
     const data = await loadBibleChapter(
       state.bibleState.translation,
       state.bibleState.book,
-      state.bibleState.chapter
+      state.bibleState.chapter,
+      session.signal
     );
-    if (data) await playBibleCurrent(data);
+    if (data && isSessionActive(session.sessionId)) {
+      await playQueue(bibleDataToTracks(data), 0, session);
+    }
     return;
   }
-  // Seamless next-chapter auto-advance for novels & biographies!
   if (
     current &&
     current.type === "novel" &&
@@ -1583,21 +1653,28 @@ let syncHeartbeatId = null;
 
 function startSyncHeartbeat() {
   clearInterval(syncHeartbeatId);
-  state.lastAudioProgressAt = Date.now();
-  state.lastAudioTime = audioEl.currentTime || 0;
+  playerMachine.lastProgressAt = Date.now();
+  playerMachine.lastTime = audioEl.currentTime || 0;
   syncHeartbeatId = setInterval(() => {
-    if (!audioEl.paused && !audioEl.ended) {
+    if (!audioEl.paused && !audioEl.ended && playerMachine.desiredPlaying) {
       const cur = audioEl.currentTime || 0;
       syncActiveSubtitle(cur, audioEl.duration || 0);
-      // Anti-freeze watchdog: if audio stopped advancing for 8 seconds while supposed to be playing, auto-recover!
-      if (Math.abs(cur - state.lastAudioTime) > 0.05) {
-        state.lastAudioTime = cur;
-        state.lastAudioProgressAt = Date.now();
-        state.stallRecoverCount = 0;
-        clearSwitchingStatus();
-      } else if (!state.isRecoveringStall && Date.now() - state.lastAudioProgressAt > 8000) {
-        state.lastAudioProgressAt = Date.now();
-        recoverStalledAudio("声音停顿超过 8 秒");
+      if (Math.abs(cur - playerMachine.lastTime) > 0.05) {
+        playerMachine.lastTime = cur;
+        playerMachine.lastProgressAt = Date.now();
+        if (playerMachine.status === "BUFFERING") {
+          playerMachine.status = "PLAYING";
+          clearSwitchingStatus();
+        }
+      } else if (
+        document.visibilityState === "visible" &&
+        !audioEl.seeking &&
+        !playerMachine.isRecovering &&
+        Date.now() >= playerMachine.visibilityGraceUntil &&
+        Date.now() - playerMachine.lastProgressAt > 9000
+      ) {
+        playerMachine.lastProgressAt = Date.now();
+        recoverStalledAudio("声音停顿超过 9 秒");
       }
     }
   }, 250);
@@ -1613,41 +1690,62 @@ audioEl.addEventListener("loadedmetadata", () => {
   syncActiveSubtitle(audioEl.currentTime || 0, audioEl.duration || 0);
 });
 
+audioEl.addEventListener("seeked", () => {
+  state.activeSubIndex = -1;
+  playerMachine.lastTime = audioEl.currentTime || 0;
+  playerMachine.lastProgressAt = Date.now();
+  syncActiveSubtitle(audioEl.currentTime || 0, audioEl.duration || 0);
+});
+
 audioEl.addEventListener("playing", () => {
+  playerMachine.status = "PLAYING";
+  playerMachine.retryCount = 0;
   syncPlayButtons(true);
   clearSwitchingStatus();
-  state.lastAudioProgressAt = Date.now();
-  state.lastAudioTime = audioEl.currentTime || 0;
+  playerMachine.lastProgressAt = Date.now();
+  playerMachine.lastTime = audioEl.currentTime || 0;
+  logDiag("audio_playing", { sessionId: playerMachine.sessionId }, audioEl);
   startSyncHeartbeat();
   syncActiveSubtitle(audioEl.currentTime || 0, audioEl.duration || 0);
 });
 
 audioEl.addEventListener("waiting", () => {
-  if (!audioEl.paused && state.queue[state.queueIndex]) {
+  if (!audioEl.paused && state.queue[state.queueIndex] && playerMachine.desiredPlaying) {
+    playerMachine.status = "BUFFERING";
     setSwitchingStatus("⏳ 网络正在缓冲音频，请稍候...");
   }
 });
 
 audioEl.addEventListener("stalled", () => {
-  if (!audioEl.paused && state.queue[state.queueIndex] && !state.isRecoveringStall) {
-    setSwitchingStatus("🔄 音频流短暂卡顿，正在自动续接...");
+  if (
+    !audioEl.paused &&
+    playerMachine.desiredPlaying &&
+    state.queue[state.queueIndex] &&
+    !playerMachine.isRecovering &&
+    document.visibilityState === "visible"
+  ) {
     const stalledAt = audioEl.currentTime || 0;
-    const reqSnapshot = state.playRequestId;
-    setTimeout(() => {
+    const snapId = playerMachine.sessionId;
+    logDiag("audio_stalled", { sessionId: snapId, stalledAt }, audioEl);
+    setSwitchingStatus("🔄 音频流短暂卡顿，正在观察并自动续接...");
+    clearTimeout(playerMachine.recoveryTimer);
+    playerMachine.recoveryTimer = setTimeout(() => {
       if (
-        reqSnapshot === state.playRequestId &&
+        isSessionActive(snapId) &&
+        playerMachine.desiredPlaying &&
         !audioEl.paused &&
         !audioEl.ended &&
         Math.abs((audioEl.currentTime || 0) - stalledAt) < 0.05
       ) {
         recoverStalledAudio("音频流中断");
       }
-    }, 5500);
+    }, 6500);
   }
 });
 
 audioEl.addEventListener("error", () => {
-  if (state.queue[state.queueIndex] && audioEl.src && !state.isRecoveringStall) {
+  if (state.queue[state.queueIndex] && audioEl.src && playerMachine.desiredPlaying && !playerMachine.isRecovering) {
+    logDiag("audio_error", { sessionId: playerMachine.sessionId }, audioEl);
     recoverStalledAudio("音频加载出错");
   }
 });
@@ -1679,10 +1777,13 @@ audioEl.addEventListener("timeupdate", () => {
   syncActiveSubtitle(cur, dur);
 });
 audioEl.addEventListener("ended", () => {
+  markTrackEnded();
+  if (playerMachine.sleepLocked) return;
   if (state.sleepStopAfterTrack) {
     state.sleepStopAfterTrack = false;
     document.getElementById("sleep-timer-select").value = "0";
     updateSleepTimerDisplay();
+    invalidatePlaybackSession({ reason: "sleep_end_of_track", lockSleep: true, audioEl });
     showToast("🌙 本条已播完，晚安！");
     return;
   }
@@ -1755,28 +1856,46 @@ async function toggleWakeLockManual() {
 
 document.addEventListener("visibilitychange", () => {
   if (document.visibilityState === "visible") {
+    // 1. Grant 6s watchdog grace so waking iPhone from lock screen NEVER triggers a false stall reload! (Claude P0-2)
+    grantVisibilityGrace(6000);
+    // 2. Check absolute wall-clock sleep timer deadline immediately upon waking! (Codex P0-3)
+    if (state.sleepTimerEnd && Date.now() >= state.sleepTimerEnd) {
+      clearInterval(state.sleepIntervalId);
+      state.sleepTimerEnd = null;
+      document.getElementById("sleep-timer-select").value = "0";
+      updateSleepTimerDisplay();
+      fadeOutAndPause("🌙 睡眠定时已到期，已停止播放，晚安！");
+      return;
+    }
     if (state.wakeLockManual || (!audioEl.paused && state.settings.keepScreenOn)) {
       requestWakeLock(true);
     }
+    state.activeSubIndex = -1;
+    syncActiveSubtitle(audioEl.currentTime || 0, audioEl.duration || 0);
   }
 });
 
-// ==================== Sleep Timer & Voice-Response Smart Sleep Guard ====================
+// ==================== Sleep Timer & Optional Idle Prompt ====================
 
-function fadeOutAndPause(reasonMsg = "🌙 已柔和淡出停播，晚安！") {
+function fadeOutAndPause(reasonMsg = "🌙 已到点停播，晚安！") {
   clearInterval(fadeOutAndPause._id);
   stopSleepGuardPromptMic();
   stopContinuousMicGuard();
   stopHandsFreeWakeWord();
-  // Release manual wake lock on sleep shutdown so iPhone/iPad can turn off screen & save battery!
+  // Highest-priority sleep lock: invalidates ALL in-flight TTS & prevents ended-event resurrection! (Codex BUG 02)
+  invalidatePlaybackSession({ reason: "sleep_shutdown", lockSleep: true, audioEl });
   state.wakeLockManual = false;
   const savedVol = state.settings.volume ?? 0.85;
-  if (audioEl.paused) {
-    audioEl.volume = savedVol;
+
+  if (audioEl.paused || detectIOS()) {
+    // On iPhone/iPad Safari, audioEl.volume is OS read-only (no-op fade) -> pause reliably and immediately! (Claude Illusion #2)
+    audioEl.pause();
+    if (!detectIOS()) audioEl.volume = savedVol;
     releaseWakeLock();
+    showToast(reasonMsg, 4500);
     return;
   }
-  const steps = 20;
+  const steps = 16;
   const startVol = audioEl.volume || savedVol;
   let step = 0;
   fadeOutAndPause._id = setInterval(() => {
@@ -1789,7 +1908,7 @@ function fadeOutAndPause(reasonMsg = "🌙 已柔和淡出停播，晚安！") {
       releaseWakeLock();
       showToast(reasonMsg, 4500);
     }
-  }, 400); // 8 seconds gentle fade-out
+  }, 300);
 }
 
 function recordUserActivity() {
@@ -1878,11 +1997,11 @@ async function startContinuousMicGuard() {
   } catch (e) {}
 }
 
-function toggleSleepGuard(forceVal = null) {
+function toggleSleepGuard(forceVal = null, silent = false) {
   state.sleepGuardEnabled = forceVal !== null ? !!forceVal : !state.sleepGuardEnabled;
   const btn = document.getElementById("btn-sleep-guard");
   btn.classList.toggle("guard-on", state.sleepGuardEnabled);
-  btn.textContent = state.sleepGuardEnabled ? "😴 入睡检测: 开" : "😴 入睡检测: 关";
+  btn.textContent = state.sleepGuardEnabled ? "⏰ 无操作询问: 开" : "⏰ 无操作询问: 关";
   state.lastUserActivity = Date.now();
 
   clearInterval(state.sleepGuardCheckId);
@@ -1890,10 +2009,9 @@ function toggleSleepGuard(forceVal = null) {
     if (state.settings.continuousMicGuard) {
       startContinuousMicGuard();
     }
-    showToast(
-      "😴 入睡检测已开启：安静 20 分钟将自动降低音量，20 秒内说一声即可继续听，睡着无声则淡出停播并息屏",
-      4500
-    );
+    if (!silent) {
+      showToast("⏰ 已开启 20 分钟无操作询问（若长时间未碰屏会弹窗询问是否继续，无人回应则停播）", 4500);
+    }
     state.sleepGuardCheckId = setInterval(() => {
       if (!state.sleepGuardEnabled || audioEl.paused || state.sleepGuardPromptOpen) return;
       const idleMs = Date.now() - state.lastUserActivity;
@@ -1904,7 +2022,7 @@ function toggleSleepGuard(forceVal = null) {
   } else {
     stopContinuousMicGuard();
     dismissSleepGuardPrompt(false);
-    showToast("已关闭智能入睡检测");
+    if (!silent) showToast("已关闭无操作询问");
   }
 }
 
@@ -2027,65 +2145,62 @@ function updateSleepTimerDisplay() {
   }
 }
 
-// ==================== Offline Cache ====================
+// ==================== Full-Chapter Offline Bundles + PC Pack Import ====================
 
-function saveOfflineRegistry() {
-  localStorage.setItem("er_offline_items", JSON.stringify(state.offlineItems));
+function setOfflineProgress(msg) {
+  const bar = document.getElementById("offline-progress-bar");
+  const txt = document.getElementById("offline-progress-text");
+  if (!bar || !txt) return;
+  if (msg) {
+    txt.textContent = msg;
+    bar.classList.remove("hidden");
+  } else {
+    bar.classList.add("hidden");
+  }
+}
+
+async function refreshOfflineHubFromDb() {
+  state.offlineItems = await loadOfflineBundles();
   renderOfflineHub();
 }
 
-async function cacheTrackOffline(track) {
-  if (!("caches" in window)) {
-    showToast("当前浏览器不支持离线缓存，请使用 Safari 或 Chrome");
-    return;
-  }
-  showToast("✈️ 正在下载音频到本机离线缓存...");
+async function cacheTracksOfflineBundle(tracks, meta = {}) {
+  if (!tracks || !tracks.length) return;
+  const first = tracks[0];
+  const title = meta.title || first.title;
+  const bundleId = meta.id || first.id || `bundle_${Date.now()}`;
+  showToast(`✈️ 开始完整离线保存《${title}》（共 ${tracks.length} 页 + 同步字幕）...`, 3500);
   try {
-    const cache = await caches.open(OFFLINE_CACHE_NAME);
-    const id = track.id || `off_${Date.now()}`;
-    let cacheTargetUrl = `/offline-audio/${encodeURIComponent(id)}.mp3`;
-    let respToCache = null;
-
-    if (track._blob) {
-      respToCache = new Response(track._blob, { status: 200, headers: { "Content-Type": "audio/mpeg" } });
-    } else if (!track.audioUrl && track.text) {
-      const blob = await fetchTtsBlob(track.text, track.voice || state.settings.voice);
-      track._blob = blob;
-      respToCache = new Response(blob, { status: 200, headers: { "Content-Type": "audio/mpeg" } });
-    } else {
-      const url = track.cachedUrl || track.audioUrl;
-      if (url.startsWith("data:") || url.startsWith("blob:")) {
-        const fetched = await fetch(url);
-        const blob = await fetched.blob();
-        respToCache = new Response(blob, { status: 200, headers: { "Content-Type": "audio/mpeg" } });
-      } else {
-        let fetchUrl = url;
-        if (/^https?:\/\//i.test(url) && !url.startsWith(window.location.origin)) {
-          fetchUrl = `/api/proxy-audio?url=${encodeURIComponent(url)}`;
-        }
-        cacheTargetUrl = fetchUrl;
-        const resp = await fetch(fetchUrl);
-        if (!resp.ok) throw new Error(`下载失败 HTTP ${resp.status}`);
-        respToCache = resp.clone();
-      }
-    }
-
-    await cache.put(cacheTargetUrl, respToCache);
-    const entry = {
-      id,
-      title: track.title,
-      source: track.source || "离线内容",
-      badge: track.badge || "离线",
-      text: track.text || "",
-      cachedUrl: cacheTargetUrl,
-      savedAt: new Date().toLocaleString("zh-CN"),
-    };
-    state.offlineItems = [entry, ...state.offlineItems.filter((x) => x.cachedUrl !== cacheTargetUrl)];
-    saveOfflineRegistry();
-    showToast("✅ 已离线缓存！机场/飞机上没网也能直接播放");
+    const bundle = await cacheTracksBundle({
+      bundleId,
+      title,
+      source: meta.source || first.source || "离线收听包",
+      badge: meta.badge || first.badge || "离线整章",
+      tracks,
+      fetchTtsTimedFn: fetchTtsTimed,
+      voice: state.settings.voice,
+      onProgress: (m) => setOfflineProgress(m),
+    });
+    setOfflineProgress("");
+    await refreshOfflineHubFromDb();
+    showToast(
+      `✅ 已完整离线保存（${bundle.pageCount} 页 · ${bundle.sizeMB} MB${bundle.hasSyncedSubtitles ? " · 含精准同步字幕" : ""}），飞行模式也能听和拖进度！`,
+      4500
+    );
   } catch (err) {
-    showToast(`缓存失败：${err.message}`, 3500);
+    setOfflineProgress("");
+    showToast(`离线缓存失败：${err.message}`, 4000);
   }
+}
+
+async function cacheTrackOffline(track) {
+  if (!track) return;
+  await cacheTracksOfflineBundle([track], {
+    id: track.id,
+    title: track.title,
+    source: track.source,
+    badge: track.badge,
+  });
 }
 
 function renderOfflineHub() {
@@ -2096,24 +2211,24 @@ function renderOfflineHub() {
   const container = document.getElementById("offline-list");
   if (!state.offlineItems.length) {
     container.innerHTML =
-      '<div class="empty-box">还没有离线缓存的内容。去新闻、现代圣经或有声书里点「✈️ 离线缓存」，出发坐飞机前就能打包好！</div>';
+      '<div class="empty-box">还没有离线收听包。去圣经/新闻点「✈️ 离线缓存」即可整章打包（含同步字幕），或点右上角「📦 导入电脑预生成包」导入用家里电脑提前做好的零延迟整书包！</div>';
     return;
   }
 
   container.innerHTML = state.offlineItems
     .map(
-      (item, idx) => `
+      (b, idx) => `
       <article class="item-card">
         <div>
           <div class="item-meta">
-            <span class="tag amber">${escapeHtml(item.badge)}</span>
-            <span>${escapeHtml(item.savedAt)}</span>
+            <span class="tag amber">${escapeHtml(b.badge || "离线整章")}</span>
+            <span>${b.pageCount || 1} 段 · ${b.sizeMB || 0} MB · ${escapeHtml(b.savedAt || "")}</span>
           </div>
-          <h3 class="item-title" style="margin-top:8px">${escapeHtml(item.title)}</h3>
-          <p class="item-desc">${escapeHtml((item.text || item.source).slice(0, 140))}</p>
+          <h3 class="item-title" style="margin-top:8px">${escapeHtml(b.title)}</h3>
+          <p class="item-desc">${escapeHtml(b.source || "")}${b.hasSyncedSubtitles ? " · 🎯 含离线原生同步字幕" : ""}</p>
         </div>
         <div class="item-actions">
-          <button class="btn-primary small" data-off-play="${idx}">▶ 离线播放</button>
+          <button class="btn-primary small" data-off-play="${idx}">▶ 离线连播</button>
           <button class="btn-ghost small" data-off-del="${idx}">删除</button>
         </div>
       </article>`
@@ -2121,19 +2236,19 @@ function renderOfflineHub() {
     .join("");
 
   container.querySelectorAll("[data-off-play]").forEach((btn) => {
-    btn.addEventListener("click", () => playQueue(state.offlineItems, parseInt(btn.dataset.offPlay, 10)));
+    btn.addEventListener("click", () => {
+      const bundle = state.offlineItems[parseInt(btn.dataset.offPlay, 10)];
+      if (bundle?.tracks?.length) playQueue(bundle.tracks, 0);
+    });
   });
 
   container.querySelectorAll("[data-off-del]").forEach((btn) => {
     btn.addEventListener("click", async () => {
       const idx = parseInt(btn.dataset.offDel, 10);
-      const removed = state.offlineItems.splice(idx, 1)[0];
-      if (removed && "caches" in window) {
-        const cache = await caches.open(OFFLINE_CACHE_NAME);
-        await cache.delete(removed.cachedUrl);
-      }
-      saveOfflineRegistry();
-      showToast("已删除该条离线缓存");
+      const removed = state.offlineItems[idx];
+      if (removed) await deleteOfflineBundle(removed);
+      await refreshOfflineHubFromDb();
+      showToast("已删除该离线收听包");
     });
   });
 }
@@ -2396,10 +2511,12 @@ function exportVocabCsv() {
   });
   const csv = "\uFEFF" + rows.map((r) => r.map((c) => `"${String(c).replace(/"/g, '""')}"`).join(",")).join("\n");
   const blob = new Blob([csv], { type: "text/csv;charset=utf-8;" });
+  const csvUrl = createManagedObjectUrl(blob);
   const a = document.createElement("a");
-  a.href = URL.createObjectURL(blob);
+  a.href = csvUrl;
   a.download = `my-english-vocab-${new Date().toISOString().slice(0, 10)}.csv`;
   a.click();
+  setTimeout(() => revokeManagedObjectUrl(csvUrl), 5000);
   showToast("✅ 已导出单词簿 CSV 文件");
 }
 
@@ -2607,17 +2724,13 @@ function renderBibleTocGrid() {
             localStorage.setItem("er_bible_state", JSON.stringify(state.bibleState));
             document.getElementById("bible-toc-panel").classList.add("hidden");
             document.getElementById("btn-bible-toc-toggle").textContent = "📑 展开 66 卷目录";
+            const session = beginPlaybackIntent(`bible_toc_${book.id}_${chNum}`, audioEl);
             setSwitchingStatus(`正在切换圣经：${book.zh} 第 ${chNum} 章...`);
-            const cur = state.queue[state.queueIndex];
-            const wasPlayingBible = !audioEl.paused && cur && cur.type === "bible";
-            if (wasPlayingBible) {
-              ++state.playRequestId;
-              stopAudioImmediately();
-            }
-            loadBibleChapter(state.bibleState.translation, book.id, chNum).then((data) => {
-              if (data) {
-                playBibleCurrent(data);
-              } else {
+            stopAudioImmediately({ invalidate: false });
+            loadBibleChapter(state.bibleState.translation, book.id, chNum, session.signal).then((data) => {
+              if (data && isSessionActive(session.sessionId)) {
+                playQueue(bibleDataToTracks(data), 0, session);
+              } else if (isSessionActive(session.sessionId)) {
                 clearSwitchingStatus();
               }
             });
@@ -2641,14 +2754,14 @@ function populateChapterSelect() {
   chSel.innerHTML = opts;
 }
 
-async function loadBibleChapter(translation, book, chapter) {
+async function loadBibleChapter(translation, book, chapter, signal = null) {
   const versesEl = document.getElementById("bible-verses");
   document.getElementById("bible-ai-story-box").classList.add("hidden");
   versesEl.innerHTML = '<div class="loading-box">正在加载现代英语圣经章节...</div>';
   try {
     const data = await apiGet(
       `/api/bible/chapter?translation=${encodeURIComponent(translation)}&book=${encodeURIComponent(book)}&chapter=${chapter}`,
-      { cacheTtlMs: 600000 }
+      { cacheTtlMs: 600000, signal }
     );
     state.currentBibleData = data;
     document.getElementById("bible-title").textContent =
@@ -2694,6 +2807,7 @@ function bibleDataToTracks(data) {
         audioUrl: humanUrl,
         isOriginalAudio: true,
         skipAutoTranscribe: true,
+        audioMatchesText: data.audio_matches_text !== false,
         nextChapter: data.next_chapter,
       },
     ];
@@ -2737,8 +2851,13 @@ function saveBookProgress(bookKey, zhTitle, chapterNum, pageNum = 1, totalChapte
     totalChapters: parseInt(totalChapters || 0, 10),
     updatedAt: Date.now(),
   };
-  localStorage.setItem("er_book_progress", JSON.stringify(state.bookProgress));
-  renderCuratedBooksShelf();
+  try {
+    localStorage.setItem("er_book_progress", JSON.stringify(state.bookProgress));
+  } catch (e) {}
+  // Only re-render book shelf DOM when Novels tab is currently visible! (Codex BUG 08)
+  if (document.getElementById("tab-novels")?.classList.contains("active")) {
+    renderCuratedBooksShelf();
+  }
 }
 
 function getBookProgress(bookKey) {
@@ -2747,13 +2866,16 @@ function getBookProgress(bookKey) {
 
 async function playPrecisionSyncedNovelChapter(bookTitle, zhTitle, chapterNum, startPage = 1) {
   const label = zhTitle || bookTitle;
+  // Claim authoritative sessionId BEFORE any network await so rapid chapter clicks NEVER race! (Codex BUG 01)
+  const session = beginPlaybackIntent(`novel_${bookTitle}_c${chapterNum}`, audioEl);
   setSwitchingStatus(`正在切换：《${label}》第 ${chapterNum} 章原版文字与语音...`);
   showToast(`🎯 正在加载《${label}》第 ${chapterNum} 章...`);
   try {
     const res = await apiGet(
       `/api/books/text?title=${encodeURIComponent(bookTitle)}&chapter=${chapterNum}`,
-      { cacheTtlMs: 900000 }
+      { cacheTtlMs: 900000, signal: session.signal }
     );
+    if (!isSessionActive(session.sessionId)) return;
     if (!res.found || !res.text) {
       clearSwitchingStatus();
       showToast("未找到该章原版文字，请试试听真人有声书");
@@ -2769,69 +2891,58 @@ async function playPrecisionSyncedNovelChapter(bookTitle, zhTitle, chapterNum, s
       totalChapters: res.total_chapters || 0,
       pageNum: idx + 1,
       title: `${zhTitle || res.book_title} · 第 ${res.chapter || chapterNum} 章 (第 ${idx + 1}/${pages.length} 页)`,
-      source: `${res.book_title} · 🎯 毫秒精准同步朗读`,
+      source: `${res.book_title} · 🎯 原生句级同步朗读`,
       badge: `第${res.chapter || chapterNum}章·P${idx + 1}`,
       text: pageText,
       voice: state.settings.voice || "en-US-AndrewNeural",
     }));
     document.getElementById("book-tracks-modal").classList.add("hidden");
     const startIdx = Math.min(Math.max(0, startPage - 1), tracks.length - 1);
-    await playQueue(tracks, startIdx);
+    await playQueue(tracks, startIdx, session);
   } catch (err) {
+    if (!isSessionActive(session.sessionId) || err?.name === "AbortError") return;
     clearSwitchingStatus();
     showToast(`加载失败：${err.message}`, 3500);
   }
 }
 
+let tocOpenToken = 0;
+
 async function openBookTableOfContents(bookCard) {
+  const myToken = ++tocOpenToken;
   const modal = document.getElementById("book-tracks-modal");
   const titleEl = document.getElementById("tracks-modal-title");
   const subEl = document.getElementById("tracks-modal-sub");
   const bodyEl = document.getElementById("tracks-modal-body");
   modal.classList.remove("hidden");
   titleEl.textContent = `📑 ${bookCard.zh_title} — 目录`;
-  subEl.textContent = "正在加载全书章节目录与免费真人有声书...";
-  bodyEl.innerHTML = '<div class="loading-box">正在加载全书目录，请稍候...</div>';
-
-  // Load Gutenberg TOC + LibriVox human tracks in parallel (with client cache for instant re-opening!)
-  const [tocRes, lvSearch] = await Promise.allSettled([
-    apiGet(`/api/books/toc?title=${encodeURIComponent(bookCard.query)}`, { cacheTtlMs: 900000 }),
-    apiGet(`/api/audiobooks/search?q=${encodeURIComponent(bookCard.query)}`, { cacheTtlMs: 900000 }),
-  ]);
-
-  const toc = tocRes.status === "fulfilled" && tocRes.value?.found ? tocRes.value : null;
-  let lvBook = null;
-  let lvTracks = [];
-  if (lvSearch.status === "fulfilled" && lvSearch.value?.books?.length) {
-    lvBook = lvSearch.value.books.find((x) => x.url_rss) || lvSearch.value.books[0];
-    try {
-      const tr = await apiGet(`/api/audiobooks/tracks?rss_url=${encodeURIComponent(lvBook.url_rss)}`, { cacheTtlMs: 900000 });
-      lvTracks = tr.tracks || [];
-    } catch (e) {}
-  }
-
-  const lvQueue = lvTracks.map((t) => ({
-    id: `lv_${lvBook?.id || "b"}_${t.index}`,
-    type: "novel",
-    title: `${bookCard.zh_title} — ${t.title}`,
-    source: `LibriVox 真人朗读 · ${bookCard.author || ""}`,
-    badge: "真人有声书",
-    text: "",
-    audioUrl: t.audio_url,
-    isOriginalAudio: true,
-    bookTitle: bookCard.query,
-    zhTitle: bookCard.zh_title,
-    chapterIndex: t.index,
-    chapterNum: t.index,
-  }));
+  subEl.textContent = "正在秒速加载全书章节目录...";
+  bodyEl.innerHTML = '<div class="loading-box">正在加载全书目录...</div>';
 
   const savedProg = getBookProgress(bookCard.query);
 
-  if (toc && toc.chapters.length) {
-    subEl.textContent = `共 ${toc.total_chapters} 章${savedProg ? ` · 🔖 上次读到第 ${savedProg.chapter} 章` : ""} · 推荐「🎯 精准同步读」（毫秒高亮+自动翻章），也可听「🎧 真人版」`;
+  // 1. Kick off Gutenberg TOC & LibriVox search in parallel, but render Gutenberg TOC IMMEDIATELY (never blocked by slow LibriVox! Codex BUG 07)
+  const lvPromise = apiGet(`/api/audiobooks/search?q=${encodeURIComponent(bookCard.query)}`, { cacheTtlMs: 900000 })
+    .then(async (lvSearch) => {
+      if (!lvSearch?.books?.length) return null;
+      const lvBook = lvSearch.books.find((x) => x.url_rss) || lvSearch.books[0];
+      const tr = await apiGet(`/api/audiobooks/tracks?rss_url=${encodeURIComponent(lvBook.url_rss)}`, { cacheTtlMs: 900000 });
+      return { lvBook, lvTracks: tr.tracks || [] };
+    })
+    .catch(() => null);
+
+  let toc = null;
+  try {
+    const tocData = await apiGet(`/api/books/toc?title=${encodeURIComponent(bookCard.query)}`, { cacheTtlMs: 900000 });
+    if (tocData?.found && tocData.chapters?.length) toc = tocData;
+  } catch (e) {}
+
+  if (myToken !== tocOpenToken) return;
+
+  if (toc) {
+    subEl.textContent = `共 ${toc.total_chapters} 章${savedProg ? ` · 🔖 上次读到第 ${savedProg.chapter} 章` : ""} · 点「🎯 精准同步读」立刻开听（真人版按钮后台自动补全）`;
     bodyEl.innerHTML = toc.chapters
       .map((ch, idx) => {
-        const hasLv = idx < lvQueue.length;
         const isLast = savedProg && savedProg.chapter === ch.index;
         return `
         <div class="track-row" style="${isLast ? "border-color:rgba(245,176,65,0.7);background:rgba(245,176,65,0.08)" : ""}">
@@ -2839,9 +2950,8 @@ async function openBookTableOfContents(bookCard) {
             <div class="track-row-title">${isLast ? "🔖 " : ""}第 ${ch.index} 章 · ${escapeHtml(ch.title)}</div>
             <div class="hint-text" style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${escapeHtml(ch.preview || "")}</div>
           </div>
-          <div class="bar-actions" style="flex:0 0 auto">
+          <div class="bar-actions" style="flex:0 0 auto" data-toc-actions="${idx}">
             <button class="btn-primary small" data-toc-sync="${ch.index}">🎯 精准同步读</button>
-            ${hasLv ? `<button class="btn-ghost small" data-toc-lv="${idx}">🎧 真人版</button>` : ""}
           </div>
         </div>`;
       })
@@ -2853,14 +2963,46 @@ async function openBookTableOfContents(bookCard) {
       });
     });
 
-    bodyEl.querySelectorAll("[data-toc-lv]").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        playQueue(lvQueue, parseInt(btn.dataset.tocLv, 10));
-        modal.classList.add("hidden");
+    // Asynchronously inject LibriVox human buttons once ready — zero blocking!
+    lvPromise.then((lvRes) => {
+      if (myToken !== tocOpenToken || !lvRes || !lvRes.lvTracks.length) return;
+      const { lvBook, lvTracks } = lvRes;
+      const lvQueue = lvTracks.map((t) => ({
+        id: `lv_${lvBook.id || "b"}_${t.index}`,
+        type: "novel",
+        title: `${bookCard.zh_title} — ${t.title}`,
+        source: `LibriVox 真人朗读 · ${bookCard.author || ""}`,
+        badge: "真人有声书",
+        text: "",
+        audioUrl: t.audio_url,
+        isOriginalAudio: true,
+        bookTitle: bookCard.query,
+        zhTitle: bookCard.zh_title,
+        chapterIndex: t.index,
+        chapterNum: t.index,
+      }));
+      bodyEl.querySelectorAll("[data-toc-actions]").forEach((wrap) => {
+        const idx = parseInt(wrap.dataset.tocActions, 10);
+        if (idx < lvQueue.length) {
+          const b = document.createElement("button");
+          b.className = "btn-ghost small";
+          b.textContent = "🎧 真人版";
+          b.addEventListener("click", () => {
+            playQueue(lvQueue, idx);
+            modal.classList.add("hidden");
+          });
+          wrap.appendChild(b);
+        }
       });
     });
-  } else if (lvBook) {
-    await openAudiobookTracks(lvBook);
+    return;
+  }
+
+  // Fallback if Gutenberg TOC unavailable
+  const lvRes = await lvPromise;
+  if (myToken !== tocOpenToken) return;
+  if (lvRes?.lvBook) {
+    await openAudiobookTracks(lvRes.lvBook);
   } else {
     bodyEl.innerHTML = '<div class="empty-box">暂时未能拉取该书目录，请稍后重试。</div>';
   }
@@ -3334,15 +3476,34 @@ async function toggleMicRecording() {
   }
 
   try {
+    if (state.handsFreeOn && state.handsFreeRec) {
+      try {
+        state.handsFreeRec.stop();
+      } catch (e) {}
+    }
     state.isRecording = true;
     state.mediaRecorder = await startSmartVoiceRecorder({
       btn,
       labelEl: label,
       idleLabel: "点我说话",
+      onCancel: () => {
+        state.isRecording = false;
+        state.mediaRecorder = null;
+        if (state.handsFreeOn && state._restartHandsFreeRec) {
+          setTimeout(() => {
+            if (state.handsFreeOn && !state.isDirectorRecording && !state.isRecording) state._restartHandsFreeRec();
+          }, 400);
+        }
+      },
       onAudioReady: async (base64, mime) => {
         state.isRecording = false;
         state.mediaRecorder = null;
         await sendCoachTurn({ audioBase64: base64, audioMime: mime });
+        if (state.handsFreeOn && state._restartHandsFreeRec) {
+          setTimeout(() => {
+            if (state.handsFreeOn && !state.isDirectorRecording && !state.isRecording) state._restartHandsFreeRec();
+          }, 400);
+        }
       },
     });
     if (!state.mediaRecorder) state.isRecording = false;
@@ -3355,40 +3516,59 @@ async function toggleMicRecording() {
   }
 }
 
-// ==================== One-Tap Bedtime Auto-Radio ====================
+// ==================== Stable Bedtime Mode (Reliable Timer, Zero Mic Interference, Never Killed at 20m!) ====================
 
 async function startBedtimeRadio(minutes = 30) {
-  showToast(`🌙 正在为你编排今晚睡前电台（今日精选新闻 + 现代圣经 + ${minutes}分钟定时 + 入睡检测）...`);
+  const session = beginPlaybackIntent(`bedtime_${minutes}`, audioEl);
+  setSwitchingStatus(`🌙 正在启动稳定睡前连播（${minutes} 分钟准时停播，不开麦、不被 20 分钟检测打断）...`);
   const queue = [];
 
+  // Fetch news resiliently — if news fails, still play Bible! (Codex BUG 07)
   try {
-    // Always fetch short readable text news (category=all) so Bedtime Radio NEVER accidentally pulls a 30-min untimed podcast!
-    const newsData = await apiGet("/api/news?category=all");
+    const newsData = await apiGet("/api/news?category=all", { cacheTtlMs: 300000, signal: session.signal });
     const articleNews = (newsData.items || []).filter((n) => !n.is_podcast);
     articleNews.slice(0, 3).forEach((n) => queue.push(newsToTrack(n)));
+  } catch (e) {}
 
-    if (!state.currentBibleData) {
-      await loadBibleChapter(state.bibleState.translation, state.bibleState.book, state.bibleState.chapter);
-    }
-    if (state.currentBibleData) {
-      queue.push(...bibleDataToTracks(state.currentBibleData));
-    }
+  if (!isSessionActive(session.sessionId)) return;
 
-    if (!queue.length) {
-      showToast("未能拉取到内容，请检查网络");
-      return;
-    }
-
-    state.settings.speed = 0.85;
-    document.getElementById("player-speed").value = "0.85";
-    document.getElementById("sleep-timer-select").value = String(minutes);
-    setSleepTimer(minutes);
-    toggleSleepGuard(true);
-
-    await playQueue(queue, 0);
-  } catch (err) {
-    showToast(`编排睡前连播失败：${err.message}`, 3500);
+  if (!state.currentBibleData) {
+    await loadBibleChapter(state.bibleState.translation, state.bibleState.book, state.bibleState.chapter, session.signal);
   }
+  if (!isSessionActive(session.sessionId)) return;
+
+  if (state.currentBibleData) {
+    queue.push(...bibleDataToTracks(state.currentBibleData));
+  }
+
+  if (!queue.length) {
+    clearSwitchingStatus();
+    showToast("未能拉取到内容，请检查网络");
+    return;
+  }
+
+  state.settings.speed = 0.85;
+  document.getElementById("player-speed").value = "0.85";
+  const timerSel = document.getElementById("sleep-timer-select");
+  if (timerSel) {
+    if (![...timerSel.options].some((o) => o.value === String(minutes))) {
+      const opt = document.createElement("option");
+      opt.value = String(minutes);
+      opt.textContent = `${minutes} 分钟后停`;
+      timerSel.appendChild(opt);
+    }
+    timerSel.value = String(minutes);
+  }
+  setSleepTimer(minutes);
+  // Explicitly turn OFF 20-minute idle guard & hands-free mic so 30-min bedtime listening is NEVER interrupted! (Codex Illusion #7 & P0-3)
+  toggleSleepGuard(false, true);
+  stopHandsFreeWakeWord();
+
+  const iosTip = detectIOS()
+    ? "（提示：iPhone 锁屏可顺手在自带「时钟 → 计时器 → 启用停止播放」加一层系统双保险）"
+    : "";
+  showToast(`🌙 稳定睡前连播已开启：${minutes} 分钟后准时停播${iosTip}`, 5000);
+  await playQueue(queue, 0, session);
 }
 
 // ==================== Global Click-to-Define Listener ====================
@@ -3406,6 +3586,9 @@ document.addEventListener("click", (e) => {
 function switchTab(tabName) {
   document.querySelectorAll(".nav-tab").forEach((t) => t.classList.toggle("active", t.dataset.tab === tabName));
   document.querySelectorAll(".tab-panel").forEach((p) => p.classList.toggle("active", p.id === `tab-${tabName}`));
+  if (tabName === "novels") {
+    renderCuratedBooksShelf();
+  }
 }
 
 function openPlayerSheet() {
@@ -3642,19 +3825,19 @@ function bindEvents() {
     if (state.newsItems.length) playQueue(state.newsItems.slice(0, 5).map(newsToTrack), 0);
   });
 
-  // Helper: switch Bible chapter cleanly — if Bible audio was playing, stop old chapter IMMEDIATELY and play new chapter!
+  // Helper: switch Bible chapter cleanly — immediately claims sessionId so rapid switches NEVER race! (Codex BUG 01)
   const switchBibleChapterAndMaybePlay = async (translation, book, chapter) => {
     const cur = state.queue[state.queueIndex];
-    const wasPlayingBible = !audioEl.paused && cur && cur.type === "bible";
+    const wasPlayingBible = (playerMachine.desiredPlaying || !audioEl.paused) && cur && cur.type === "bible";
     const bookObj = state.bibleBooks.find((x) => x.id === book);
+    const session = wasPlayingBible ? beginPlaybackIntent(`bible_switch_${book}_${chapter}`, audioEl) : null;
     setSwitchingStatus(`正在切换圣经：${bookObj ? bookObj.zh : book} 第 ${chapter} 章...`);
     if (wasPlayingBible) {
-      ++state.playRequestId;
-      stopAudioImmediately();
+      stopAudioImmediately({ invalidate: false });
     }
-    const data = await loadBibleChapter(translation, book, chapter);
-    if (data && wasPlayingBible) {
-      await playBibleCurrent(data);
+    const data = await loadBibleChapter(translation, book, chapter, session?.signal);
+    if (data && wasPlayingBible && session && isSessionActive(session.sessionId)) {
+      await playQueue(bibleDataToTracks(data), 0, session);
     } else {
       clearSwitchingStatus();
     }
@@ -3710,7 +3893,15 @@ function bindEvents() {
   });
   document.getElementById("btn-bible-play").addEventListener("click", () => playBibleCurrent());
   document.getElementById("btn-bible-cache").addEventListener("click", () => {
-    if (state.currentBibleData) cacheTrackOffline(bibleDataToTrack(state.currentBibleData));
+    if (!state.currentBibleData) return;
+    const d = state.currentBibleData;
+    // Cache ALL pages of the chapter + native timestamps (never only [0]! Codex BUG 23 & 24)
+    cacheTracksOfflineBundle(bibleDataToTracks(d), {
+      id: `bible_${d.translation}_${d.book.id}_${d.chapter}`,
+      title: `📖 ${d.book.zh} (${d.book.en}) 第 ${d.chapter} 章`,
+      source: `现代英语圣经 · ${d.translation}`,
+      badge: "圣经整章离线",
+    });
   });
   document.getElementById("btn-bible-bedtime").addEventListener("click", async () => {
     if (!state.currentBibleData) return;
@@ -3881,19 +4072,58 @@ When we start, greet me warmly in clear American English and ask which scenario 
     document.querySelectorAll(".msg-zh").forEach((el) => el.classList.toggle("hidden", !e.target.checked));
   });
 
-  // Offline clear
+  // Diagnostics export & 1-tap resume button
+  document.getElementById("btn-export-diag")?.addEventListener("click", () => {
+    exportDiagnosticsJson();
+    showToast("📋 已导出播放诊断日志 JSON（不含任何 Key 或隐私内容）");
+  });
+  document.getElementById("btn-tap-resume-audio")?.addEventListener("click", () => {
+    if (audioEl.src) {
+      playerMachine.desiredPlaying = true;
+      playerMachine.sleepLocked = false;
+      audioEl.play().then(() => clearSwitchingStatus()).catch(() => playCurrentTrack());
+    } else if (state.queue[state.queueIndex]) {
+      playCurrentTrack();
+    }
+  });
+
+  // Offline PC pack import & clear
+  document.getElementById("offline-pack-file")?.addEventListener("change", async (e) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    e.target.value = "";
+    try {
+      const bundle = await importPcOfflinePack(file, (m) => setOfflineProgress(m));
+      setOfflineProgress("");
+      await refreshOfflineHubFromDb();
+      showToast(`✅ 已导入《${bundle.title}》（${bundle.pageCount} 段 · ${bundle.sizeMB} MB），零网络零延迟离线播放！`, 4500);
+    } catch (err) {
+      setOfflineProgress("");
+      showToast(`导入失败：${err.message}`, 4000);
+    }
+  });
   document.getElementById("btn-clear-offline").addEventListener("click", async () => {
     if (!state.offlineItems.length) return;
-    if ("caches" in window) await caches.delete(OFFLINE_CACHE_NAME);
-    state.offlineItems = [];
-    saveOfflineRegistry();
+    await clearAllOfflineBundles();
+    await refreshOfflineHubFromDb();
     showToast("已清空所有离线缓存");
   });
 
   // Player controls
   const togglePlay = () => {
-    if (audioEl.paused) audioEl.play().catch(() => {});
-    else audioEl.pause();
+    if (audioEl.paused) {
+      if (!audioEl.src && state.queue[state.queueIndex]) {
+        playCurrentTrack();
+        return;
+      }
+      playerMachine.desiredPlaying = true;
+      playerMachine.sleepLocked = false;
+      audioEl.play().catch(() => playCurrentTrack());
+    } else {
+      playerMachine.desiredPlaying = false;
+      playerMachine.status = "PAUSED";
+      audioEl.pause();
+    }
   };
   document.getElementById("btn-play-pause").addEventListener("click", togglePlay);
   document.getElementById("sheet-play-pause").addEventListener("click", togglePlay);
@@ -3932,7 +4162,18 @@ When we start, greet me warmly in clear American English and ask which scenario 
   document.getElementById("btn-collapse-player").addEventListener("click", closePlayerSheet);
   document.getElementById("btn-cache-current").addEventListener("click", () => {
     const cur = state.queue[state.queueIndex];
-    if (cur) cacheTrackOffline(cur);
+    if (!cur) return;
+    // If playing a multi-page chapter (novel or Bible), cache the whole chapter bundle!
+    if ((cur.type === "novel" || cur.type === "bible") && state.queue.length > 1 && state.queue.length <= 25) {
+      cacheTracksOfflineBundle(state.queue, {
+        id: `q_${cur.id}`,
+        title: cur.zhTitle ? `${cur.zhTitle} 第 ${cur.chapterNum || 1} 章` : cur.title,
+        source: cur.source,
+        badge: "整章离线包",
+      });
+    } else {
+      cacheTrackOffline(cur);
+    }
   });
   document.getElementById("btn-ask-ai-current").addEventListener("click", () => {
     const cur = state.queue[state.queueIndex];
@@ -3964,7 +4205,7 @@ async function init() {
     updateAiStatusIndicator();
   } catch (e) {}
 
-  renderOfflineHub();
+  await refreshOfflineHubFromDb();
   renderVocabList();
   await Promise.allSettled([loadNews("all"), initBible(), loadTalks("college_bound"), initCuratedBooks(), initCoach()]);
 }
